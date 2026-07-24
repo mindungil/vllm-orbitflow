@@ -371,7 +371,11 @@ class OrbitFlowPlanner:
     def _candidates(self, profile: RequestProfile) -> tuple[_Candidate, ...]:
         layers = self.config.num_layers
         by_offload_count: dict[int, _Candidate] = {}
-        for stride in range(1, layers + 2):
+        # The paper's distance domain starts at one: every offloaded layer
+        # must be issued at least one layer before it is consumed.  A stride
+        # of one would mean distance zero and offload every layer, leaving no
+        # compute window in which to overlap any H2D transfer.
+        for stride in range(2, layers + 2):
             offloaded = tuple(
                 (layer + 1) % stride == 0 and stride <= layers
                 for layer in range(layers)

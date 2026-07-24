@@ -17,6 +17,7 @@ class OrbitFlowConnectorMetadata(KVConnectorMetadata):
     finished_request_ids: set[str] | None = None
     migration_deposit_layers: dict[str, tuple[int, ...]] | None = None
     request_valid_prefix_blocks: dict[str, int] | None = None
+    request_dirty_block_ranges: dict[str, tuple[int, int]] | None = None
 
 
 @dataclass

@@ -49,8 +49,13 @@ def test_planner_uses_request_wise_placements() -> None:
     )
 
     assert placement.gpu_bytes <= 500
-    assert placement.for_request("expensive").num_gpu_layers == 4
-    assert placement.for_request("cheap").num_gpu_layers == 0
+    assert placement.for_request("expensive").num_gpu_layers == 3
+    assert placement.for_request("cheap").num_gpu_layers == 2
+    assert all(
+        request.prefetch_distance >= 1
+        for request in placement.requests
+        if request.num_gpu_layers < 4
+    )
     assert not placement.paused_request_ids
 
 
@@ -69,7 +74,9 @@ def test_planner_pauses_largest_request_when_infeasible() -> None:
 
 
 def test_token_deposit_can_make_placement_feasible() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=0))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200)
+    )
     deposited = RequestProfile(
         request_id="request",
         kv_bytes_per_layer=100,
@@ -86,13 +93,13 @@ def test_token_deposit_can_make_placement_feasible() -> None:
         reason=PlacementReason.INITIAL,
     )
 
-    assert placement.for_request("request").gpu_layers == ()
+    assert placement.for_request("request").gpu_layers == (0, 2)
     assert not placement.for_request("request").violates_slo
 
 
 def test_planner_never_pauses_last_request_for_slo_only() -> None:
     planner = OrbitFlowPlanner(
-        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=0)
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200)
     )
 
     placement = planner.plan(
@@ -239,6 +246,23 @@ def test_layer_swap_is_split_into_demotion_then_promotion() -> None:
     ) == (0, 2, 3)
 
 
+def test_migration_requires_enough_remaining_decode_tokens() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(
+        OrbitFlowConnectorScheduler
+    )
+    scheduler._min_migration_remaining_tokens = 32
+
+    assert scheduler._migration_has_decode_budget(
+        SimpleNamespace(num_output_tokens=0, max_tokens=24)
+    )
+    assert not scheduler._migration_has_decode_budget(
+        SimpleNamespace(num_output_tokens=1, max_tokens=24)
+    )
+    assert scheduler._migration_has_decode_budget(
+        SimpleNamespace(num_output_tokens=96, max_tokens=128)
+    )
+
+
 def test_deposit_metadata_only_includes_scheduled_requests() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(
         OrbitFlowConnectorScheduler
@@ -325,11 +349,11 @@ def test_planner_respects_maximum_prefetch_distance() -> None:
 def test_request_wise_distance_beats_uniform_ablation() -> None:
     profiles = [
         RequestProfile("a", 100, 4, 0.1, 100),
-        RequestProfile("b", 100, 4, 0.1, 100),
+        RequestProfile("b", 100, 4, 1.0, 100),
     ]
     common = dict(
-        num_layers=8,
-        gpu_capacity_bytes=400,
+        num_layers=4,
+        gpu_capacity_bytes=500,
         solver_backend="search",
         max_prefetch_distance=7,
         max_slo_violations=2,
@@ -355,7 +379,7 @@ def test_request_wise_distance_beats_uniform_ablation() -> None:
     uniform_distances = {
         request.prefetch_distance for request in uniform.requests
     }
-    assert request_distances == {0, 1}
+    assert request_distances == {1, 3}
     assert len(uniform_distances) == 1
     assert (
         request_wise.requests[0].predicted_tbt_ms
@@ -403,7 +427,7 @@ def test_block_allocator_reuses_staging_across_layers() -> None:
 
 
 def test_block_allocator_rejects_staging_overflow() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=0))
+    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=10))
     placement = planner.plan(
         [
             RequestProfile(
@@ -418,7 +442,7 @@ def test_block_allocator_rejects_staging_overflow() -> None:
         step=0,
         reason=PlacementReason.INITIAL,
     )
-    allocator = OrbitFlowBlockAllocator(4, 2)
+    allocator = OrbitFlowBlockAllocator(5, 2)
 
     with pytest.raises(MemoryError, match="staging blocks"):
         allocator.build_plan(placement, {"request": 3}, num_layers=2)

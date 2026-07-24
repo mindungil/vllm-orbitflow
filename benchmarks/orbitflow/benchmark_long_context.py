@@ -47,6 +47,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-staging-blocks", type=int)
     parser.add_argument("--prefetch-distance", type=int, default=2)
     parser.add_argument("--tbt-slo-ms", type=float, default=100)
+    parser.add_argument(
+        "--request-tbt-slos",
+        help="Comma-separated per-request TBT SLOs, cycled by request index.",
+    )
     parser.add_argument("--max-slo-violations", type=int, default=0)
     parser.add_argument(
         "--solver-backend",
@@ -55,6 +59,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--solver-timeout-ms", type=int, default=100)
     parser.add_argument("--min-replan-interval-steps", type=int, default=16)
+    parser.add_argument(
+        "--min-migration-remaining-tokens", type=int, default=32
+    )
     parser.add_argument("--validate-transfers", action="store_true")
     parser.add_argument("--disable-transfer-coalescing", action="store_true")
     parser.add_argument("--enforce-eager", action="store_true")
@@ -77,6 +84,17 @@ def percentile(values: list[float], quantile: float) -> float:
     )
 
 
+def request_tbt_slos(args: argparse.Namespace) -> list[float]:
+    values = (
+        [float(value) for value in args.request_tbt_slos.split(",")]
+        if args.request_tbt_slos
+        else [args.tbt_slo_ms]
+    )
+    if not values or min(values) <= 0:
+        raise ValueError("request TBT SLOs must be positive")
+    return values
+
+
 def connector_config(args: argparse.Namespace) -> KVTransferConfig | None:
     if args.mode == "baseline":
         return None
@@ -90,6 +108,9 @@ def connector_config(args: argparse.Namespace) -> KVTransferConfig | None:
         "solver_backend": args.solver_backend,
         "solver_timeout_ms": args.solver_timeout_ms,
         "min_replan_interval_steps": args.min_replan_interval_steps,
+        "min_migration_remaining_tokens": (
+            args.min_migration_remaining_tokens
+        ),
         "uniform_prefetch_distance": args.mode == "uniform",
         "validate_transfers": args.validate_transfers,
         "coalesce_transfers": not args.disable_transfer_coalescing,
@@ -146,6 +167,7 @@ def summarize(args: argparse.Namespace, outputs: list[Any], elapsed: float) -> d
     all_e2e = []
     generated = 0
     prompt_tokens = 0
+    request_slos = request_tbt_slos(args)
     for output in outputs:
         stats = output.metrics
         token_ids = output.outputs[0].token_ids
@@ -158,6 +180,7 @@ def summarize(args: argparse.Namespace, outputs: list[Any], elapsed: float) -> d
             / max(num_output - 1, 1)
         )
         e2e_ms = float((stats.last_token_ts - stats.queued_ts) * 1000)
+        request_slo = request_slos[int(output.request_id) % len(request_slos)]
         all_ttft.append(ttft_ms)
         all_tbt.append(tbt_ms)
         all_e2e.append(e2e_ms)
@@ -169,7 +192,8 @@ def summarize(args: argparse.Namespace, outputs: list[Any], elapsed: float) -> d
                 "ttft_ms": ttft_ms,
                 "mean_tbt_ms": tbt_ms,
                 "e2e_ms": e2e_ms,
-                "violates_tbt_slo": tbt_ms > args.tbt_slo_ms,
+                "tbt_slo_ms": request_slo,
+                "violates_tbt_slo": tbt_ms > request_slo,
                 "output_sha256": hashlib.sha256(
                     json.dumps(token_ids).encode()
                 ).hexdigest(),
@@ -212,6 +236,7 @@ def main() -> None:
         raise ValueError("prompt lengths must be positive")
     if max(lengths) + args.output_len > args.max_model_len:
         raise ValueError("prompt plus output exceeds max-model-len")
+    request_slos = request_tbt_slos(args)
 
     llm = LLM(
         model=args.model,
@@ -233,12 +258,26 @@ def main() -> None:
         args.seed,
         args.prompt_pattern,
     )
-    sampling = SamplingParams(
-        temperature=0,
-        ignore_eos=True,
-        max_tokens=args.output_len,
-        detokenize=False,
-    )
+    sampling = [
+        SamplingParams(
+            temperature=0,
+            ignore_eos=True,
+            max_tokens=args.output_len,
+            detokenize=False,
+            extra_args=(
+                {
+                    "kv_transfer_params": {
+                        "orbitflow_tbt_slo_ms": request_slos[
+                            index % len(request_slos)
+                        ]
+                    }
+                }
+                if args.mode != "baseline"
+                else None
+            ),
+        )
+        for index in range(args.num_prompts)
+    ]
     start = time.perf_counter()
     outputs = llm.generate(prompts, sampling, use_tqdm=False)
     elapsed = time.perf_counter() - start

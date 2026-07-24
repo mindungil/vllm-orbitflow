@@ -37,6 +37,16 @@ def test_contiguous_runs_coalesce_adjacent_blocks() -> None:
     ]
 
 
+def test_store_range_uses_dirty_blocks_except_for_deposit() -> None:
+    store = OrbitFlowLayerStore(("layer.0",), 0, 8)
+    store._dirty_block_ranges = {"request": (2, 4)}
+
+    assert store._store_block_range("request", 0, 6) == (2, 4)
+
+    store._deposit_layers = {"request": frozenset({0})}
+    assert store._store_block_range("request", 0, 6) == (0, 6)
+
+
 def test_deposit_completion_is_reported_once() -> None:
     store = OrbitFlowLayerStore(("layer.0",), 0, 1)
     store._deposit_layers = {"request": frozenset({0})}

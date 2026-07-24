@@ -91,6 +91,13 @@ class OrbitFlowConnectorScheduler:
         )
         if not 0 < self._profile_alpha <= 1:
             raise ValueError("profile_ewma_alpha must be in (0, 1]")
+        self._min_migration_remaining_tokens = int(
+            extra_config.get("min_migration_remaining_tokens", 32)
+        )
+        if self._min_migration_remaining_tokens < 0:
+            raise ValueError(
+                "min_migration_remaining_tokens must be non-negative"
+            )
         self._measured_layer_ms: float | None = None
         self._measured_bandwidth_bytes_per_ms: float | None = None
         self._last_actual_tbt_ms: float | None = None
@@ -177,6 +184,20 @@ class OrbitFlowConnectorScheduler:
                 for req_id in active_ids
                 if (request := self._requests.get(req_id)) is not None
             },
+            request_dirty_block_ranges={
+                req_id: (
+                    request.num_computed_tokens // self._block_size,
+                    (
+                        request.num_computed_tokens + num_scheduled_tokens
+                        + self._block_size - 1
+                    )
+                    // self._block_size,
+                )
+                for req_id, num_scheduled_tokens in (
+                    scheduler_output.num_scheduled_tokens.items()
+                )
+                if (request := self._requests.get(req_id)) is not None
+            },
         )
 
     def prepare_requests(
@@ -236,6 +257,11 @@ class OrbitFlowConnectorScheduler:
                 and req_id not in self._migration_cooldown
                 and current != request.gpu_layers
             ):
+                tracked = self._requests.get(req_id)
+                if tracked is not None and not self._migration_has_decode_budget(
+                    tracked
+                ):
+                    continue
                 desired = request.gpu_layers
                 # Split a layer-set swap into a demotion-only phase followed
                 # by a promotion-only phase. This gives the worker a complete
@@ -316,6 +342,15 @@ class OrbitFlowConnectorScheduler:
                 physical.paused_request_ids,
             )
         return self._prepared_placement
+
+    def _migration_has_decode_budget(self, request) -> bool:
+        output_tokens = getattr(request, "num_output_tokens", 0)
+        if output_tokens <= 0:
+            return True
+        remaining = request.max_tokens - output_tokens
+        return remaining >= getattr(
+            self, "_min_migration_remaining_tokens", 0
+        )
 
     @staticmethod
     def _migration_phase(

@@ -112,6 +112,7 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
                 else {},
                 self._connector_metadata.migration_deposit_layers or {},
                 self._connector_metadata.request_valid_prefix_blocks or {},
+                self._connector_metadata.request_dirty_block_ranges or {},
             )
         if (
             self._layer_pipeline is not None

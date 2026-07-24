@@ -37,6 +37,10 @@ across groups, while OrbitFlow deliberately reuses staging IDs across layers.
 
 Loads are started ahead of the consuming attention layer and synchronized
 immediately before its KV update. Stores run on a separate CUDA stream.
+Normal decode stores copy only the logical KV blocks intersecting the tokens
+scheduled in that forward; unchanged context pages remain in their durable
+CPU backing. A residence demotion still deposits the complete layer arena
+before its GPU pages are reassigned.
 Residence changes use a two-step protocol: demoted layers are deposited and
 synchronized first, every tensor-parallel worker acknowledges completion,
 then the scheduler atomically rewrites block ownership and the worker loads
@@ -87,6 +91,8 @@ Useful connector settings:
 - `coalesce_transfers`: merge adjacent pages into DMA runs (default `true`);
 - `solver_backend`: `auto`, `gurobi`, or exact-search fallback;
 - `profile_ewma_alpha`: runtime-profile feedback smoothing;
+- `min_migration_remaining_tokens`: suppress residence migrations that cannot
+  amortize before a nearly finished decode completes (default `32`);
 - `cpu_cache_bytes`, `nvme_path`, `nvme_bytes`: CPU/NVMe tier budgets.
 
 `cpu_bytes_to_use` and `cpu_bytes_to_use_per_rank` remain accepted as

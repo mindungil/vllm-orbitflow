@@ -56,6 +56,7 @@ class OrbitFlowLayerStore:
         self._executed_request_ids: set[str] = set()
         self._force_load_layers: dict[str, frozenset[int]] = {}
         self._valid_prefix_blocks: dict[str, int] = {}
+        self._dirty_block_ranges: dict[str, tuple[int, int]] = {}
         self._completed_force_loads: set[tuple[str, int]] = set()
         self._cpu: dict[tuple[str, str], torch.Tensor] = {}
         self._nvme: dict[
@@ -81,6 +82,7 @@ class OrbitFlowLayerStore:
         resident_layers: dict[str, frozenset[int]],
         migration_deposit_layers: dict[str, tuple[int, ...]],
         request_valid_prefix_blocks: dict[str, int] | None = None,
+        request_dirty_block_ranges: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         topology_changed = bool(finished_request_ids)
         for req_id, groups in request_blocks.items():
@@ -107,6 +109,7 @@ class OrbitFlowLayerStore:
             for req_id, layers in migration_deposit_layers.items()
         }
         self._valid_prefix_blocks = request_valid_prefix_blocks or {}
+        self._dirty_block_ranges = request_dirty_block_ranges or {}
         for req_id, groups in request_blocks.items():
             previous_groups = old_blocks.get(req_id)
             previous_resident = old_residence.get(req_id, frozenset())
@@ -307,7 +310,12 @@ class OrbitFlowLayerStore:
                 gpu_ids = groups[layer_idx]
                 dst = self._get_cpu((req_id, layer_name))
                 gpu = self._blocks_view(kv_layer)
-                for logical_idx, gpu_id, count in self._transfer_runs(gpu_ids):
+                block_start, block_end = self._store_block_range(
+                    req_id, layer_idx, len(gpu_ids)
+                )
+                selected_ids = gpu_ids[block_start:block_end]
+                for offset, gpu_id, count in self._transfer_runs(selected_ids):
+                    logical_idx = block_start + offset
                     target = dst.narrow(0, logical_idx, count)
                     target.copy_(
                         gpu.narrow(0, gpu_id, count), non_blocking=True
@@ -369,6 +377,16 @@ class OrbitFlowLayerStore:
             or layer_idx in self._deposit_layers.get(request_id, ())
         )
 
+    def _store_block_range(
+        self, request_id: str, layer_idx: int, num_blocks: int
+    ) -> tuple[int, int]:
+        if layer_idx in self._deposit_layers.get(request_id, ()):
+            return 0, num_blocks
+        start, end = self._dirty_block_ranges.get(
+            request_id, (0, num_blocks)
+        )
+        return min(start, num_blocks), min(end, num_blocks)
+
     def _has_backing(self, request_id: str, layer_idx: int) -> bool:
         key = (request_id, self._layer_names[layer_idx])
         return key in self._cpu or key in self._nvme
@@ -407,8 +425,12 @@ class OrbitFlowLayerStore:
             if not self._needs_store(req_id, layer_idx):
                 continue
             expected_arena = self._get_cpu((req_id, layer_name))
+            _, valid_end = self._dirty_block_ranges.get(
+                req_id,
+                (0, self._valid_prefix_blocks.get(req_id, 0)),
+            )
             for logical_idx, gpu_id in enumerate(
-                self._request_blocks[req_id][layer_idx]
+                self._request_blocks[req_id][layer_idx][:valid_end]
             ):
                 if not torch.equal(gpu[gpu_id].cpu(), expected_arena[logical_idx]):
                     raise RuntimeError(
