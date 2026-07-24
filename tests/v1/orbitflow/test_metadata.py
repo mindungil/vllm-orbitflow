@@ -10,6 +10,7 @@ def test_worker_profile_aggregation_preserves_per_rank_bandwidth() -> None:
         h2d_ms=3,
         h2d_bytes=100,
         completed_deposit_request_ids=("a", "b"),
+        executed_request_ids=("a", "b"),
     )
     second = OrbitFlowWorkerMetadata(
         compute_ms=6,
@@ -17,6 +18,7 @@ def test_worker_profile_aggregation_preserves_per_rank_bandwidth() -> None:
         h2d_ms=5,
         h2d_bytes=100,
         completed_deposit_request_ids=("b", "c"),
+        executed_request_ids=("b", "c"),
     )
 
     result = first.aggregate(second)
@@ -27,3 +29,4 @@ def test_worker_profile_aggregation_preserves_per_rank_bandwidth() -> None:
     assert result.h2d_ms == 5
     assert result.h2d_bytes == 100
     assert result.completed_deposit_request_ids == ("b",)
+    assert result.executed_request_ids == ("b",)

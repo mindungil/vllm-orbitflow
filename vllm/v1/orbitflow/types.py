@@ -23,6 +23,8 @@ class OrbitFlowConfig:
     solver_backend: str = "auto"
     solver_timeout_ms: int = 20
     max_plan_steps: int = 1000
+    max_prefetch_distance: int | None = None
+    uniform_prefetch_distance: bool = False
 
     def __post_init__(self) -> None:
         if self.num_layers <= 0:
@@ -41,6 +43,11 @@ class OrbitFlowConfig:
             raise ValueError("solver_timeout_ms must be positive")
         if self.max_plan_steps <= 0:
             raise ValueError("max_plan_steps must be positive")
+        if (
+            self.max_prefetch_distance is not None
+            and self.max_prefetch_distance < 0
+        ):
+            raise ValueError("max_prefetch_distance must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +82,11 @@ class RequestPlacement:
     predicted_tbt_ms: float
     gpu_bytes: int
     violates_slo: bool
+    prefetch_distance: int = 0
+
+    def __post_init__(self) -> None:
+        if self.prefetch_distance < 0:
+            raise ValueError("prefetch_distance must be non-negative")
 
     @property
     def num_gpu_layers(self) -> int:

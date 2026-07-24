@@ -54,6 +54,13 @@ class OrbitFlowConnectorScheduler:
         ].kv_cache_spec.block_size
         self._num_layers = num_layers
         self._num_staging_banks = kv_cache_config.orbitflow_num_staging_banks
+        self._initial_gpu_layers = tuple(
+            range(kv_cache_config.orbitflow_num_resident_layers)
+        )
+        self._default_prefetch_distance = min(
+            int(extra_config.get("prefetch_distance", 2)),
+            self._num_staging_banks - 1,
+        )
         base, remainder = divmod(
             kv_cache_config.orbitflow_num_staging_blocks,
             self._num_staging_banks,
@@ -75,6 +82,10 @@ class OrbitFlowConnectorScheduler:
         self._ready_migrations: dict[
             str, tuple[tuple[int, ...], tuple[int, ...]]
         ] = {}
+        self._applying_migrations: dict[
+            str, tuple[tuple[int, ...], tuple[int, ...]]
+        ] = {}
+        self._migration_cooldown: set[str] = set()
         self._profile_alpha = float(
             extra_config.get("profile_ewma_alpha", 0.2)
         )
@@ -83,6 +94,8 @@ class OrbitFlowConnectorScheduler:
         self._measured_layer_ms: float | None = None
         self._measured_bandwidth_bytes_per_ms: float | None = None
         self._last_actual_tbt_ms: float | None = None
+        self._last_logged_epoch = 0
+        self._last_paused_request_ids: tuple[str, ...] = ()
         gpu_capacity_bytes = int(
             extra_config.get(
                 "gpu_capacity_bytes",
@@ -102,7 +115,7 @@ class OrbitFlowConnectorScheduler:
                     extra_config.get("max_slo_violations", 0)
                 ),
                 min_replan_interval_steps=int(
-                    extra_config.get("min_replan_interval_steps", 1)
+                    extra_config.get("min_replan_interval_steps", 8)
                 ),
                 solver_backend=str(
                     extra_config.get("solver_backend", "auto")
@@ -111,6 +124,10 @@ class OrbitFlowConnectorScheduler:
                     extra_config.get("solver_timeout_ms", 20)
                 ),
                 max_plan_steps=int(extra_config.get("max_plan_steps", 1000)),
+                max_prefetch_distance=self._default_prefetch_distance,
+                uniform_prefetch_distance=bool(
+                    extra_config.get("uniform_prefetch_distance", False)
+                ),
             )
         )
 
@@ -122,7 +139,9 @@ class OrbitFlowConnectorScheduler:
             self._locked_gpu_layers.pop(req_id, None)
             self._pending_migrations.pop(req_id, None)
             self._ready_migrations.pop(req_id, None)
-        placement = self._prepared_placement
+            self._applying_migrations.pop(req_id, None)
+            self._migration_cooldown.discard(req_id)
+        placement = getattr(self, "_prepared_placement", None)
         self._prepared_placement = None
         if placement is None:
             profiles = self._build_profiles(scheduler_output)
@@ -131,6 +150,7 @@ class OrbitFlowConnectorScheduler:
         self._step += 1
 
         active_ids = set(scheduler_output.num_scheduled_tokens)
+        active_deposits = self._migration_deposit_layers(active_ids)
         active_placement = BatchPlacement(
             epoch=placement.epoch,
             created_at_step=placement.created_at_step,
@@ -151,7 +171,12 @@ class OrbitFlowConnectorScheduler:
                 if req_id in active_ids
             },
             finished_request_ids=set(scheduler_output.finished_req_ids),
-            migration_deposit_layers=self._migration_deposit_layers(),
+            migration_deposit_layers=active_deposits,
+            request_valid_prefix_blocks={
+                req_id: request.num_computed_tokens // self._block_size
+                for req_id in active_ids
+                if (request := self._requests.get(req_id)) is not None
+            },
         )
 
     def prepare_requests(
@@ -199,30 +224,43 @@ class OrbitFlowConnectorScheduler:
         physical = self._enforce_physical_capacity(
             self._physical_placement(placement)
         )
-        locked_requests = []
         for request in physical.requests:
             req_id = request.request_id
             current = self._locked_gpu_layers.setdefault(
                 req_id, request.gpu_layers
             )
             pending = self._pending_migrations.get(req_id)
-            if pending is None and current != request.gpu_layers:
-                target = request.gpu_layers
+            if (
+                pending is None
+                and req_id not in self._ready_migrations
+                and req_id not in self._migration_cooldown
+                and current != request.gpu_layers
+            ):
+                desired = request.gpu_layers
+                # Split a layer-set swap into a demotion-only phase followed
+                # by a promotion-only phase. This gives the worker a complete
+                # scheduler step to deposit the old pages before any new
+                # permanent pages replace their block-table entries.
+                target = self._migration_phase(current, desired)
                 self._pending_migrations[req_id] = target
                 logger.info(
-                    "OrbitFlow scheduling residence migration for %s: %s -> %s",
+                    "OrbitFlow scheduling residence migration for %s: "
+                    "%s -> %s%s",
                     req_id,
                     current,
                     target,
+                    " (phased)" if target != desired else "",
                 )
-                if not set(current) - set(target):
-                    self._mark_migration_ready(req_id)
-                    # Promotion-only migrations need no deposit barrier and
-                    # are applied by the core scheduler in this same step.
-                    # Keep the worker placement in lockstep with the rewritten
-                    # block tables so promoted layers are force-loaded into
-                    # their new permanent pages before attention consumes them.
-                    current = target
+
+        # A promotion can need blocks that are still occupied by a demotion
+        # from the same replan. Release promotion-only migrations only after
+        # every pending demotion has crossed its D2H deposit barrier, so the
+        # core scheduler receives the whole rebalance as one atomic batch.
+        self._release_ready_promotions()
+
+        locked_requests = []
+        for request in physical.requests:
+            current = self._locked_gpu_layers[request.request_id]
             locked_requests.append(
                 RequestPlacement(
                     request_id=request.request_id,
@@ -230,6 +268,7 @@ class OrbitFlowConnectorScheduler:
                     predicted_tbt_ms=request.predicted_tbt_ms,
                     gpu_bytes=request.gpu_bytes,
                     violates_slo=request.violates_slo,
+                    prefetch_distance=request.prefetch_distance,
                 )
             )
         self._prepared_placement = BatchPlacement(
@@ -240,7 +279,37 @@ class OrbitFlowConnectorScheduler:
             requests=tuple(locked_requests),
             paused_request_ids=physical.paused_request_ids,
         )
-        if physical.paused_request_ids:
+        if self._prepared_placement.epoch != getattr(
+            self, "_last_logged_epoch", 0
+        ):
+            self._last_logged_epoch = self._prepared_placement.epoch
+            logger.info(
+                "OrbitFlow placement epoch=%d predicted_tbt_ms=%.3f "
+                "requests=%s paused=%s",
+                self._prepared_placement.epoch,
+                max(
+                    (
+                        request.predicted_tbt_ms
+                        for request in self._prepared_placement.requests
+                    ),
+                    default=0.0,
+                ),
+                [
+                    (
+                        request.request_id,
+                        request.num_gpu_layers,
+                        request.prefetch_distance,
+                    )
+                    for request in self._prepared_placement.requests
+                ],
+                self._prepared_placement.paused_request_ids,
+            )
+        paused_changed = physical.paused_request_ids != getattr(
+            self, "_last_paused_request_ids", ()
+        )
+        if paused_changed:
+            self._last_paused_request_ids = physical.paused_request_ids
+        if physical.paused_request_ids and paused_changed:
             logger.info(
                 "OrbitFlow paused requests at step %d: %s",
                 step,
@@ -248,12 +317,38 @@ class OrbitFlowConnectorScheduler:
             )
         return self._prepared_placement
 
+    @staticmethod
+    def _migration_phase(
+        current: tuple[int, ...], desired: tuple[int, ...]
+    ) -> tuple[int, ...]:
+        desired_set = set(desired)
+        demoted = set(current) - desired_set
+        promoted = desired_set - set(current)
+        if demoted and promoted:
+            return tuple(layer for layer in current if layer in desired_set)
+        return desired
+
     def update_connector_output(self, connector_output) -> None:
         metadata = connector_output.kv_connector_worker_meta
         if isinstance(metadata, OrbitFlowWorkerMetadata):
             self._update_profile(metadata)
             for req_id in metadata.completed_deposit_request_ids:
                 self._mark_migration_ready(req_id)
+            self._migration_cooldown.difference_update(
+                metadata.executed_request_ids
+            )
+            self._release_ready_promotions()
+
+    def _release_ready_promotions(self) -> None:
+        has_pending_demotion = any(
+            set(self._locked_gpu_layers.get(req_id, ())) - set(target)
+            for req_id, target in self._pending_migrations.items()
+        )
+        if has_pending_demotion:
+            return
+        promotion_ids = tuple(self._pending_migrations)
+        for req_id in promotion_ids:
+            self._mark_migration_ready(req_id)
 
     def _mark_migration_ready(self, request_id: str) -> None:
         target = self._pending_migrations.pop(request_id, None)
@@ -261,7 +356,6 @@ class OrbitFlowConnectorScheduler:
             return
         current = self._locked_gpu_layers.get(request_id, ())
         self._ready_migrations[request_id] = (current, target)
-        self._locked_gpu_layers[request_id] = target
         logger.info(
             "OrbitFlow deposit complete for %s: %s -> %s",
             request_id,
@@ -298,11 +392,54 @@ class OrbitFlowConnectorScheduler:
     ) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
         ready = self._ready_migrations
         self._ready_migrations = {}
+        self._applying_migrations = ready
         return ready
 
-    def _migration_deposit_layers(self) -> dict[str, tuple[int, ...]]:
+    def update_migrated_block_ids(
+        self, request_block_ids: dict[str, tuple[list[int], ...]]
+    ) -> None:
+        """Synchronize connector block tables after core-side migration."""
+        for req_id, groups in request_block_ids.items():
+            self._request_block_ids[req_id] = [list(group) for group in groups]
+        applying = getattr(self, "_applying_migrations", {})
+        for req_id, (_, target) in applying.items():
+            self._locked_gpu_layers[req_id] = target
+            self._migration_cooldown.add(req_id)
+        placement = getattr(self, "_prepared_placement", None)
+        if placement is not None and applying:
+            self._prepared_placement = BatchPlacement(
+                epoch=placement.epoch,
+                created_at_step=placement.created_at_step,
+                expires_at_step=placement.expires_at_step,
+                reason=placement.reason,
+                requests=tuple(
+                    RequestPlacement(
+                        request_id=request.request_id,
+                        gpu_layers=applying.get(
+                            request.request_id,
+                            ((), request.gpu_layers),
+                        )[1],
+                        predicted_tbt_ms=request.predicted_tbt_ms,
+                        gpu_bytes=request.gpu_bytes,
+                        violates_slo=request.violates_slo,
+                        prefetch_distance=request.prefetch_distance,
+                    )
+                    for request in placement.requests
+                ),
+                paused_request_ids=placement.paused_request_ids,
+            )
+        self._applying_migrations = {}
+
+    def _migration_deposit_layers(
+        self, active_request_ids: set[str] | None = None
+    ) -> dict[str, tuple[int, ...]]:
         deposits = {}
         for req_id, target in self._pending_migrations.items():
+            if (
+                active_request_ids is not None
+                and req_id not in active_request_ids
+            ):
+                continue
             current = set(self._locked_gpu_layers.get(req_id, ()))
             demoted = tuple(sorted(current - set(target)))
             if demoted:
@@ -324,6 +461,17 @@ class OrbitFlowConnectorScheduler:
                 if configured is not None
                 else request.gpu_layers
             )
+            prefetch_distance = int(
+                params.get(
+                    "orbitflow_prefetch_distance",
+                    request.prefetch_distance,
+                )
+            )
+            if not 0 <= prefetch_distance < self._num_staging_banks:
+                raise ValueError(
+                    "orbitflow_prefetch_distance must be non-negative and "
+                    "smaller than num_staging_banks"
+                )
             if len(set(gpu_layers)) != len(gpu_layers) or any(
                 layer < 0 or layer >= self._num_layers
                 for layer in gpu_layers
@@ -342,6 +490,7 @@ class OrbitFlowConnectorScheduler:
                     predicted_tbt_ms=request.predicted_tbt_ms,
                     gpu_bytes=bytes_per_layer * len(gpu_layers),
                     violates_slo=request.violates_slo,
+                    prefetch_distance=prefetch_distance,
                 )
             )
         return BatchPlacement(
@@ -351,6 +500,11 @@ class OrbitFlowConnectorScheduler:
             reason=placement.reason,
             requests=tuple(requests),
             paused_request_ids=placement.paused_request_ids,
+        )
+        logger.info(
+            "OrbitFlow admitted late request %s with initial residence %s",
+            request.request_id,
+            self._initial_gpu_layers,
         )
 
     def _enforce_physical_capacity(
@@ -478,6 +632,35 @@ class OrbitFlowConnectorScheduler:
 
     def on_new_request(self, request) -> None:
         self._requests[request.request_id] = request
+        placement = self._prepared_placement
+        if placement is None or any(
+            item.request_id == request.request_id
+            for item in placement.requests
+        ):
+            return
+
+        # Requests may arrive while a scheduler step is already admitting the
+        # batch, after prepare_requests() has run. The coordinator allocates
+        # those requests with its configured initial contiguous residence.
+        # Include that exact residence in this step's worker metadata and lock
+        # it so the next replan performs a real, deposit-safe migration.
+        self._locked_gpu_layers[request.request_id] = self._initial_gpu_layers
+        appended = RequestPlacement(
+            request_id=request.request_id,
+            gpu_layers=self._initial_gpu_layers,
+            predicted_tbt_ms=0.0,
+            gpu_bytes=0,
+            violates_slo=False,
+            prefetch_distance=self._default_prefetch_distance,
+        )
+        self._prepared_placement = BatchPlacement(
+            epoch=placement.epoch,
+            created_at_step=placement.created_at_step,
+            expires_at_step=placement.expires_at_step,
+            reason=placement.reason,
+            requests=(*placement.requests, appended),
+            paused_request_ids=placement.paused_request_ids,
+        )
 
     def request_finished(self, request_id: str) -> None:
         self._requests.pop(request_id, None)
@@ -485,3 +668,5 @@ class OrbitFlowConnectorScheduler:
         self._locked_gpu_layers.pop(request_id, None)
         self._pending_migrations.pop(request_id, None)
         self._ready_migrations.pop(request_id, None)
+        self._applying_migrations.pop(request_id, None)
+        self._migration_cooldown.discard(request_id)

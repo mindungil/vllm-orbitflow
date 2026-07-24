@@ -7,10 +7,13 @@ from pathlib import Path
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.orbitflow.profiler import (
     OrbitFlowProfile,
     OrbitFlowRuntimeProfiler,
 )
+
+logger = init_logger(__name__)
 
 
 class OrbitFlowLayerStore:
@@ -50,7 +53,10 @@ class OrbitFlowLayerStore:
         self._resident_layers: dict[str, frozenset[int]] = {}
         self._deposit_layers: dict[str, frozenset[int]] = {}
         self._completed_deposit_request_ids: set[str] = set()
+        self._executed_request_ids: set[str] = set()
         self._force_load_layers: dict[str, frozenset[int]] = {}
+        self._valid_prefix_blocks: dict[str, int] = {}
+        self._completed_force_loads: set[tuple[str, int]] = set()
         self._cpu: dict[tuple[str, str], torch.Tensor] = {}
         self._nvme: dict[
             tuple[str, str], tuple[Path, tuple[int, ...], torch.dtype, int]
@@ -58,8 +64,9 @@ class OrbitFlowLayerStore:
         self._last_access: dict[tuple[str, str], int] = {}
         self._access_clock = 0
         self._stream: torch.cuda.Stream | None = None
-        self._load_events: dict[str, torch.cuda.Event] = {}
-        self._validated_layers: set[str] = set()
+        self._load_events: dict[str, list[torch.cuda.Event]] = {}
+        self._loaded_requests: dict[str, set[str]] = {}
+        self._validated_layers: set[tuple[str, str]] = set()
         self._profiler = OrbitFlowRuntimeProfiler()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
@@ -73,6 +80,7 @@ class OrbitFlowLayerStore:
         finished_request_ids: set[str],
         resident_layers: dict[str, frozenset[int]],
         migration_deposit_layers: dict[str, tuple[int, ...]],
+        request_valid_prefix_blocks: dict[str, int] | None = None,
     ) -> None:
         topology_changed = bool(finished_request_ids)
         for req_id, groups in request_blocks.items():
@@ -98,23 +106,40 @@ class OrbitFlowLayerStore:
             req_id: frozenset(layers)
             for req_id, layers in migration_deposit_layers.items()
         }
-        self._force_load_layers = {}
+        self._valid_prefix_blocks = request_valid_prefix_blocks or {}
         for req_id, groups in request_blocks.items():
             previous_groups = old_blocks.get(req_id)
             previous_resident = old_residence.get(req_id, frozenset())
+            request_resident = resident_layers.get(req_id, frozenset())
             forced = {
                 layer
                 for layer, group in enumerate(groups)
                 if (
                     previous_groups is not None
                     and tuple(previous_groups[layer]) != tuple(group)
-                    and layer in resident_layers.get(req_id, ())
-                    and layer not in previous_resident
+                    and layer in request_resident
+                    and (
+                        layer not in previous_resident
+                        or self._has_backing(req_id, layer)
+                    )
                 )
             }
+            forced.update(
+                layer
+                for layer in self._force_load_layers.get(req_id, ())
+                if layer in request_resident
+            )
             if forced:
                 self._force_load_layers[req_id] = frozenset(forced)
+                logger.info(
+                    "OrbitFlow force-loading promoted layers for %s: %s",
+                    req_id,
+                    tuple(sorted(forced)),
+                )
+            else:
+                self._force_load_layers.pop(req_id, None)
         self._active_request_ids = tuple(request_blocks)
+        self._executed_request_ids.clear()
         for layer_idx in range(len(self._layer_names)):
             owners: dict[int, str] = {}
             for req_id, groups in request_blocks.items():
@@ -127,16 +152,11 @@ class OrbitFlowLayerStore:
                             f"requests={previous_owner},{req_id}"
                         )
         self._load_events.clear()
+        self._loaded_requests.clear()
         self._validated_layers.clear()
         for req_id, groups in request_blocks.items():
-            request_resident = self._resident_layers.get(
-                req_id, frozenset(range(self._num_resident))
-            )
             for layer_idx in range(len(self._layer_names)):
-                if (
-                    layer_idx in request_resident
-                    and layer_idx not in self._deposit_layers.get(req_id, ())
-                ):
+                if not self._needs_cpu_arena(req_id, layer_idx):
                     continue
                 layer_name = self._layer_names[layer_idx]
                 kv_layer = self._kv_caches[layer_name]
@@ -169,21 +189,29 @@ class OrbitFlowLayerStore:
                     self._cpu[key] = arena
                     self._touch(key)
 
-    def start_load_layer(self, layer_name: str) -> None:
+    def start_load_layer(
+        self,
+        layer_name: str,
+        request_ids: tuple[str, ...] | None = None,
+    ) -> None:
         layer_idx = self._layer_indices[layer_name]
-        if (
-            not self._has_offloaded_request(layer_idx)
-            or layer_name in self._load_events
-        ):
+        requested = (
+            self._active_request_ids if request_ids is None else request_ids
+        )
+        loaded = self._loaded_requests.setdefault(layer_name, set())
+        selected = tuple(
+            req_id
+            for req_id in requested
+            if req_id not in loaded and self._needs_load(req_id, layer_idx)
+        )
+        if not selected:
             return
         stream = self._require_stream()
         kv_layer = self._kv_caches[layer_name]
         with torch.cuda.stream(stream):
             start = self._profiler.start_transfer(stream)
             num_bytes = 0
-            for req_id in self._active_request_ids:
-                if not self._needs_load(req_id, layer_idx):
-                    continue
+            for req_id in selected:
                 groups = self._request_blocks[req_id]
                 gpu_ids = groups[layer_idx]
                 src = self._get_cpu((req_id, layer_name))
@@ -197,38 +225,80 @@ class OrbitFlowLayerStore:
             self._profiler.end_transfer(start, stream, num_bytes, "h2d")
             event = torch.cuda.Event()
             event.record(stream)
-        self._load_events[layer_name] = event
+        self._load_events.setdefault(layer_name, []).append(event)
+        loaded.update(selected)
 
-    def wait_for_layer(self, layer_name: str) -> None:
+    def wait_for_layer(
+        self,
+        layer_name: str,
+        request_ids: tuple[str, ...] | None = None,
+    ) -> None:
         layer_idx = self._layer_indices[layer_name]
         compute_stream = torch.cuda.current_stream(
             self._kv_caches[layer_name].device
         )
-        if not self._has_offloaded_request(layer_idx):
+        requested = (
+            self._active_request_ids if request_ids is None else request_ids
+        )
+        self._executed_request_ids.update(requested)
+        if not self._has_offloaded_request(layer_idx, request_ids):
             self._profiler.record_compute_start(layer_name, compute_stream)
             return
-        if layer_name not in self._load_events:
-            self.start_load_layer(layer_name)
-        event = self._load_events[layer_name]
-        compute_stream.wait_event(event)
+        self.start_load_layer(layer_name, request_ids)
+        load_events = self._load_events.get(layer_name, ())
+        for event in load_events:
+            compute_stream.wait_event(event)
         self._profiler.record_compute_start(layer_name, compute_stream)
-        if self._validate_transfers and layer_name not in self._validated_layers:
-            self._validate_layer(layer_name, layer_idx)
-            self._validated_layers.add(layer_name)
+        loaded = self._loaded_requests.get(layer_name, set())
+        self._completed_force_loads.update(
+            (req_id, layer_idx)
+            for req_id in requested
+            if req_id in loaded
+            and layer_idx in self._force_load_layers.get(req_id, ())
+        )
+        if self._validate_transfers:
+            pending_validation = tuple(
+                req_id
+                for req_id in requested
+                if self._needs_load(req_id, layer_idx)
+                and (req_id, layer_name) not in self._validated_layers
+            )
+            if pending_validation:
+                # Validation copies the GPU pages back to host immediately. A
+                # stream wait only orders later compute-stream work; it does
+                # not make an eager host read wait on the transfer stream on
+                # every backend. Explicitly fence this debug-only path.
+                for event in load_events:
+                    event.synchronize()
+                self._validate_layer(
+                    layer_name, layer_idx, pending_validation
+                )
+                self._validated_layers.update(
+                    (req_id, layer_name) for req_id in pending_validation
+                )
 
-    def store_layer(self, layer_name: str) -> None:
+    def store_layer(
+        self,
+        layer_name: str,
+        request_ids: tuple[str, ...] | None = None,
+    ) -> None:
         layer_idx = self._layer_indices[layer_name]
         kv_layer = self._kv_caches[layer_name]
         compute_stream = torch.cuda.current_stream(kv_layer.device)
         self._profiler.record_compute_end(layer_name, compute_stream)
-        if not self._has_offloaded_request(layer_idx):
+        requested = (
+            self._active_request_ids if request_ids is None else request_ids
+        )
+        if not any(
+            self._needs_store(req_id, layer_idx) for req_id in requested
+        ):
             return
         stream = self._require_stream()
         stream.wait_stream(compute_stream)
         with torch.cuda.stream(stream):
             start = self._profiler.start_transfer(stream)
             num_bytes = 0
-            for req_id in self._active_request_ids:
+            for req_id in requested:
                 if layer_idx in self._resident_layers.get(
                     req_id, ()
                 ) and layer_idx not in self._deposit_layers.get(req_id, ()):
@@ -244,12 +314,18 @@ class OrbitFlowLayerStore:
                     )
                     num_bytes += target.nbytes
             self._profiler.end_transfer(start, stream, num_bytes, "d2h")
+        if self._validate_transfers and num_bytes:
+            stream.synchronize()
+            self._validate_store_layer(layer_name, layer_idx, requested)
 
     def release(self, request_id: str) -> None:
         self._request_blocks.pop(request_id, None)
         self._resident_layers.pop(request_id, None)
         self._deposit_layers.pop(request_id, None)
         self._force_load_layers.pop(request_id, None)
+        self._completed_force_loads = {
+            item for item in self._completed_force_loads if item[0] != request_id
+        }
         for key in [key for key in self._cpu if key[0] == request_id]:
             del self._cpu[key]
             self._last_access.pop(key, None)
@@ -263,9 +339,16 @@ class OrbitFlowLayerStore:
             raise RuntimeError("KV caches must be registered before execution")
         return self._stream
 
-    def _has_offloaded_request(self, layer_idx: int) -> bool:
+    def _has_offloaded_request(
+        self,
+        layer_idx: int,
+        request_ids: tuple[str, ...] | None = None,
+    ) -> bool:
+        requested = (
+            self._active_request_ids if request_ids is None else request_ids
+        )
         return any(
-            self._needs_load(req_id, layer_idx) for req_id in self._active_request_ids
+            self._needs_load(req_id, layer_idx) for req_id in requested
         )
 
     def _needs_load(self, request_id: str, layer_idx: int) -> bool:
@@ -273,31 +356,115 @@ class OrbitFlowLayerStore:
             request_id, ()
         ) or layer_idx in self._force_load_layers.get(request_id, ())
 
+    def _needs_cpu_arena(self, request_id: str, layer_idx: int) -> bool:
+        return (
+            layer_idx not in self._resident_layers.get(request_id, ())
+            or layer_idx in self._deposit_layers.get(request_id, ())
+            or layer_idx in self._force_load_layers.get(request_id, ())
+        )
+
+    def _needs_store(self, request_id: str, layer_idx: int) -> bool:
+        return (
+            layer_idx not in self._resident_layers.get(request_id, ())
+            or layer_idx in self._deposit_layers.get(request_id, ())
+        )
+
+    def _has_backing(self, request_id: str, layer_idx: int) -> bool:
+        key = (request_id, self._layer_names[layer_idx])
+        return key in self._cpu or key in self._nvme
+
+    def _drop_backing(self, request_id: str, layer_idx: int) -> None:
+        key = (request_id, self._layer_names[layer_idx])
+        self._cpu.pop(key, None)
+        metadata = self._nvme.pop(key, None)
+        if metadata is not None:
+            metadata[0].unlink(missing_ok=True)
+        self._last_access.pop(key, None)
+
     def wait_for_pending_saves(self) -> None:
         if self._stream is not None:
             self._stream.synchronize()
         self._completed_deposit_request_ids.update(self._deposit_layers)
+        for req_id, layer_idx in self._completed_force_loads:
+            if layer_idx in self._resident_layers.get(req_id, ()):
+                self._drop_backing(req_id, layer_idx)
+            remaining = set(self._force_load_layers.get(req_id, ()))
+            remaining.discard(layer_idx)
+            if remaining:
+                self._force_load_layers[req_id] = frozenset(remaining)
+            else:
+                self._force_load_layers.pop(req_id, None)
+        self._completed_force_loads.clear()
+
+    def _validate_store_layer(
+        self,
+        layer_name: str,
+        layer_idx: int,
+        request_ids: tuple[str, ...],
+    ) -> None:
+        gpu = self._blocks_view(self._kv_caches[layer_name])
+        for req_id in request_ids:
+            if not self._needs_store(req_id, layer_idx):
+                continue
+            expected_arena = self._get_cpu((req_id, layer_name))
+            for logical_idx, gpu_id in enumerate(
+                self._request_blocks[req_id][layer_idx]
+            ):
+                if not torch.equal(gpu[gpu_id].cpu(), expected_arena[logical_idx]):
+                    raise RuntimeError(
+                        "OrbitFlow store validation failed for "
+                        f"request={req_id}, layer={layer_name}, "
+                        f"logical_block={logical_idx}, gpu_block={gpu_id}"
+                    )
 
     def take_completed_deposit_request_ids(self) -> tuple[str, ...]:
         completed = tuple(sorted(self._completed_deposit_request_ids))
         self._completed_deposit_request_ids.clear()
         return completed
 
-    def _validate_layer(self, layer_name: str, layer_idx: int) -> None:
+    def take_executed_request_ids(self) -> tuple[str, ...]:
+        executed = tuple(sorted(self._executed_request_ids))
+        self._executed_request_ids.clear()
+        return executed
+
+    def _validate_layer(
+        self,
+        layer_name: str,
+        layer_idx: int,
+        request_ids: tuple[str, ...] | None = None,
+    ) -> None:
         kv_layer = self._kv_caches[layer_name]
-        for req_id in self._active_request_ids:
+        requested = (
+            self._active_request_ids if request_ids is None else request_ids
+        )
+        for req_id in requested:
             if not self._needs_load(req_id, layer_idx):
+                continue
+            validation_key = (req_id, layer_name)
+            if validation_key in self._validated_layers:
                 continue
             groups = self._request_blocks[req_id]
             expected_arena = self._get_cpu((req_id, layer_name))
-            for logical_idx, gpu_id in enumerate(groups[layer_idx]):
+            valid_blocks = self._valid_prefix_blocks.get(
+                req_id, len(groups[layer_idx])
+            )
+            for logical_idx, gpu_id in enumerate(
+                groups[layer_idx][:valid_blocks]
+            ):
                 expected = expected_arena[logical_idx]
                 actual = self._blocks_view(kv_layer)[gpu_id]
-                if not torch.equal(actual.cpu(), expected):
+                actual_cpu = actual.cpu()
+                if not torch.equal(actual_cpu, expected):
+                    mismatch = actual_cpu != expected
+                    first = int(mismatch.flatten().nonzero()[0])
                     raise RuntimeError(
                         "OrbitFlow transfer validation failed for "
                         f"request={req_id}, layer={layer_name}, "
-                        f"logical_block={logical_idx}, gpu_block={gpu_id}"
+                        f"logical_block={logical_idx}, gpu_block={gpu_id}, "
+                        f"expected_nonzero={int(expected.count_nonzero())}, "
+                        f"actual_nonzero={int(actual_cpu.count_nonzero())}, "
+                        f"first_expected={expected.flatten()[first].item()}, "
+                        f"first_actual={actual_cpu.flatten()[first].item()}"
                     )
 
     def _block_view(self, kv_layer: torch.Tensor, block_id: int) -> torch.Tensor:

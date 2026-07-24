@@ -16,6 +16,7 @@ class OrbitFlowConnectorMetadata(KVConnectorMetadata):
     request_block_ids: dict[str, tuple[tuple[int, ...], ...]] | None = None
     finished_request_ids: set[str] | None = None
     migration_deposit_layers: dict[str, tuple[int, ...]] | None = None
+    request_valid_prefix_blocks: dict[str, int] | None = None
 
 
 @dataclass
@@ -27,6 +28,7 @@ class OrbitFlowWorkerMetadata(KVConnectorWorkerMetadata):
     d2h_ms: float = 0.0
     d2h_bytes: int = 0
     completed_deposit_request_ids: tuple[str, ...] = ()
+    executed_request_ids: tuple[str, ...] = ()
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -43,6 +45,12 @@ class OrbitFlowWorkerMetadata(KVConnectorWorkerMetadata):
                 sorted(
                     set(self.completed_deposit_request_ids)
                     & set(other.completed_deposit_request_ids)
+                )
+            ),
+            executed_request_ids=tuple(
+                sorted(
+                    set(self.executed_request_ids)
+                    & set(other.executed_request_ids)
                 )
             ),
         )

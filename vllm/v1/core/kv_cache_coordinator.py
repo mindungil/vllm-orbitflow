@@ -481,43 +481,59 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
         )
 
     def migrate_request(self, request_id: str, resident_layers: frozenset[int]) -> None:
-        current_layers = self._resident_layers(request_id)
-        if current_layers == resident_layers:
-            return
+        self.migrate_requests({request_id: resident_layers})
+
+    def migrate_requests(
+        self, targets: dict[str, frozenset[int]]
+    ) -> None:
         num_groups = len(self.single_type_managers)
-        if any(layer < 0 or layer >= num_groups for layer in resident_layers):
+        current = {
+            request_id: self._resident_layers(request_id)
+            for request_id in targets
+        }
+        if any(
+            layer < 0 or layer >= num_groups
+            for resident_layers in targets.values()
+            for layer in resident_layers
+        ):
             raise ValueError("resident layer index is out of range")
 
-        # Demotions release permanent blocks first, making them available to
-        # promotions in the same atomic reconfiguration.
-        for gid in sorted(current_layers - resident_layers):
-            manager = self.single_type_managers[gid]
-            old_blocks = manager.pop_blocks_for_free(request_id)
-            required = len(old_blocks)
-            bank = gid % self.staging.num_banks
-            virtual = self.staging.as_virtual_blocks(request_id, required, bank)
-            manager.req_to_blocks[request_id] = virtual
-            manager.num_cached_block[request_id] = 0
-            self.block_pool.free_blocks(reversed(old_blocks))
+        for request_id, resident_layers in targets.items():
+            used_banks = {
+                gid % self.staging.num_banks
+                for gid in range(num_groups)
+                if gid not in resident_layers
+            }
+            for bank in range(self.staging.num_banks):
+                if bank not in used_banks:
+                    self.staging.release_bank(request_id, bank)
 
-        for gid in sorted(resident_layers - current_layers):
-            manager = self.single_type_managers[gid]
-            virtual = manager.req_to_blocks.pop(request_id, [])
-            manager.num_cached_block.pop(request_id, None)
-            permanent = self.block_pool.get_new_blocks(len(virtual))
-            manager.req_to_blocks[request_id] = permanent
-            manager.num_cached_block[request_id] = 0
+        # Release every demotion before allocating any promotion. A sequence
+        # of individually atomic request migrations can transiently exhaust
+        # the shared pool even when the batch target is capacity-feasible.
+        for request_id, resident_layers in targets.items():
+            for gid in sorted(current[request_id] - resident_layers):
+                manager = self.single_type_managers[gid]
+                old_blocks = manager.pop_blocks_for_free(request_id)
+                required = len(old_blocks)
+                bank = gid % self.staging.num_banks
+                virtual = self.staging.as_virtual_blocks(
+                    request_id, required, bank
+                )
+                manager.req_to_blocks[request_id] = virtual
+                manager.num_cached_block[request_id] = 0
+                self.block_pool.free_blocks(reversed(old_blocks))
 
-        used_banks = {
-            gid % self.staging.num_banks
-            for gid in range(num_groups)
-            if gid not in resident_layers
-        }
-        for bank in range(self.staging.num_banks):
-            if bank not in used_banks:
-                self.staging.release_bank(request_id, bank)
+        for request_id, resident_layers in targets.items():
+            for gid in sorted(resident_layers - current[request_id]):
+                manager = self.single_type_managers[gid]
+                virtual = manager.req_to_blocks.pop(request_id, [])
+                manager.num_cached_block.pop(request_id, None)
+                permanent = self.block_pool.get_new_blocks(len(virtual))
+                manager.req_to_blocks[request_id] = permanent
+                manager.num_cached_block[request_id] = 0
 
-        self._request_resident_layers[request_id] = resident_layers
+        self._request_resident_layers.update(targets)
 
     def get_num_blocks_to_allocate(
         self,

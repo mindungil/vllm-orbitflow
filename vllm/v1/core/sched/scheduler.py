@@ -437,11 +437,39 @@ class Scheduler(SchedulerInterface):
                 self.connector, "take_ready_orbitflow_migrations", None
             )
             if take_migrations is not None:
-                for req_id, (_, target) in take_migrations().items():
-                    self.kv_cache_manager.migrate_orbitflow_request(
-                        req_id, frozenset(target)
-                    )
+                migrations = take_migrations()
+                self.kv_cache_manager.migrate_orbitflow_requests(
+                    {
+                        req_id: frozenset(target)
+                        for req_id, (_, target) in migrations.items()
+                    }
+                )
+                migrated_block_ids = {
+                    req_id: self.kv_cache_manager.get_block_ids(req_id)
+                    for req_id in migrations
+                }
+                # Promoted layers are restored in full by OrbitFlow's H2D
+                # force-load. Never let the generic fresh-block zeroer race
+                # that restore on another CUDA stream.
+                for req_id, (current, target) in migrations.items():
+                    for layer in set(target) - set(current):
+                        self._skip_zero_block_ids.update(
+                            migrated_block_ids[req_id][layer]
+                        )
+                update_block_ids = getattr(
+                    self.connector,
+                    "update_orbitflow_migrated_block_ids",
+                    None,
+                )
+                if update_block_ids is not None and migrations:
+                    update_block_ids(migrated_block_ids)
+                for req_id in migrations:
                     self._orbitflow_migrated_req_ids.add(req_id)
+                    # Do not execute against a block table rewritten in the
+                    # middle of this scheduling call. Resume on the next step,
+                    # when the V2 runner receives the complete migrated table
+                    # and the worker can force-load promoted layers first.
+                    self._orbitflow_paused_req_ids.add(req_id)
             for request_placement in placement.requests:
                 blocks = self.kv_cache_manager.get_blocks(request_placement.request_id)
                 if not any(blocks.blocks):
@@ -1191,6 +1219,16 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            sync_orbitflow = getattr(
+                self.connector, "sync_orbitflow_block_ids", None
+            )
+            if sync_orbitflow is not None:
+                sync_orbitflow(
+                    {
+                        req_id: self.kv_cache_manager.get_block_ids(req_id)
+                        for req_id in scheduler_output.num_scheduled_tokens
+                    }
+                )
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 

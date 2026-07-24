@@ -12,8 +12,10 @@ def test_transfer_validation_runs_once_per_layer_and_batch() -> None:
     store = OrbitFlowLayerStore(("layer.0",), 0, 1, validate_transfers=True)
     store._has_offloaded_request = Mock(return_value=True)
     store.start_load_layer = Mock()
-    store._load_events["layer.0"] = Mock()
+    load_event = Mock()
+    store._load_events["layer.0"] = [load_event]
     store._kv_caches["layer.0"] = Mock(device="cuda")
+    store._active_request_ids = ("request",)
     store._validate_layer = Mock()
     store._profiler = Mock()
 
@@ -21,7 +23,10 @@ def test_transfer_validation_runs_once_per_layer_and_batch() -> None:
         store.wait_for_layer("layer.0")
         store.wait_for_layer("layer.0")
 
-    store._validate_layer.assert_called_once_with("layer.0", 0)
+    store._validate_layer.assert_called_once_with(
+        "layer.0", 0, ("request",)
+    )
+    load_event.synchronize.assert_called_once_with()
 
 
 def test_contiguous_runs_coalesce_adjacent_blocks() -> None:
@@ -40,6 +45,47 @@ def test_deposit_completion_is_reported_once() -> None:
 
     assert store.take_completed_deposit_request_ids() == ("request",)
     assert store.take_completed_deposit_request_ids() == ()
+
+
+def test_executed_requests_are_reported_once() -> None:
+    store = OrbitFlowLayerStore(("layer.0",), 0, 1)
+    store._executed_request_ids = {"a", "b"}
+
+    assert store.take_executed_request_ids() == ("a", "b")
+    assert store.take_executed_request_ids() == ()
+
+
+def test_promoted_layer_keeps_cpu_arena_until_force_load() -> None:
+    store = OrbitFlowLayerStore(("layer.0",), 1, 1)
+    store._resident_layers = {"request": frozenset({0})}
+    store._deposit_layers = {}
+    store._force_load_layers = {"request": frozenset({0})}
+
+    assert store._needs_cpu_arena("request", 0)
+    assert store._needs_load("request", 0)
+    store.wait_for_pending_saves()
+    assert store._force_load_layers == {"request": frozenset({0})}
+
+
+def test_resident_deposit_layer_requires_store() -> None:
+    store = OrbitFlowLayerStore(("layer.0",), 1, 1)
+    store._resident_layers = {"request": frozenset({0})}
+    store._deposit_layers = {"request": frozenset({0})}
+
+    assert store._needs_store("request", 0)
+
+
+def test_force_loaded_resident_backing_is_released() -> None:
+    store = OrbitFlowLayerStore(("layer.0",), 1, 1)
+    key = ("request", "layer.0")
+    store._cpu[key] = torch.zeros(1)
+    store._resident_layers = {"request": frozenset({0})}
+    store._force_load_layers = {"request": frozenset({0})}
+    store._completed_force_loads = {("request", 0)}
+
+    store.wait_for_pending_saves()
+
+    assert key not in store._cpu
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires pinned memory")

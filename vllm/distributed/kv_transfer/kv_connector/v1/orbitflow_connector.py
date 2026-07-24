@@ -63,7 +63,6 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
             group.layer_names[0] for group in kv_cache_config.kv_cache_groups
         )
         extra_config = get_orbitflow_extra_config(vllm_config)
-        prefetch_distance = int(extra_config.get("prefetch_distance", 2))
         num_resident_layers = int(
             extra_config.get("num_resident_layers", len(layer_names))
         )
@@ -86,7 +85,6 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
         )
         self._layer_pipeline = OrbitFlowLayerPipeline(
             layer_names,
-            prefetch_distance=prefetch_distance,
             load=self._start_layer_load,
             wait=self._wait_layer_load,
             store=self._store_layer,
@@ -113,6 +111,7 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
                 if placement is not None
                 else {},
                 self._connector_metadata.migration_deposit_layers or {},
+                self._connector_metadata.request_valid_prefix_blocks or {},
             )
         if (
             self._layer_pipeline is not None
@@ -135,8 +134,8 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
         attn_metadata: AttentionMetadata,
         **kwargs: Any,
     ) -> None:
-        if self._layer_store is not None:
-            self._layer_store.store_layer(layer_name)
+        if self._layer_pipeline is not None:
+            self._layer_pipeline.store_layer(layer_name)
 
     def wait_for_save(self) -> None:
         if self._layer_store is not None:
@@ -156,27 +155,33 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
             completed_deposit_request_ids=(
                 self._layer_store.take_completed_deposit_request_ids()
             ),
+            executed_request_ids=(
+                self._layer_store.take_executed_request_ids()
+            ),
         )
 
     def _start_layer_load(self, action: LayerTransferAction) -> None:
         if self._layer_store is not None:
             assert self._layer_pipeline is not None
             self._layer_store.start_load_layer(
-                self._layer_pipeline.layer_names[action.layer_index]
+                self._layer_pipeline.layer_names[action.layer_index],
+                action.request_ids,
             )
 
     def _wait_layer_load(self, action: LayerTransferAction) -> None:
         if self._layer_store is not None:
             assert self._layer_pipeline is not None
             self._layer_store.wait_for_layer(
-                self._layer_pipeline.layer_names[action.layer_index]
+                self._layer_pipeline.layer_names[action.layer_index],
+                action.request_ids,
             )
 
     def _store_layer(self, action: LayerTransferAction) -> None:
         if self._layer_store is not None:
             assert self._layer_pipeline is not None
             self._layer_store.store_layer(
-                self._layer_pipeline.layer_names[action.layer_index]
+                self._layer_pipeline.layer_names[action.layer_index],
+                action.request_ids,
             )
 
     # Scheduler side.
@@ -188,6 +193,14 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
     def take_ready_orbitflow_migrations(self):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_ready_migrations()
+
+    def update_orbitflow_migrated_block_ids(self, request_block_ids):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_migrated_block_ids(request_block_ids)
+
+    def sync_orbitflow_block_ids(self, request_block_ids):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.update_migrated_block_ids(request_block_ids)
 
     def on_new_request(self, request: Request) -> None:
         assert self.connector_scheduler is not None

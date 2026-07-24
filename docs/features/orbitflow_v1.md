@@ -78,9 +78,13 @@ Useful connector settings:
 - `num_resident_layers`: physical layers with dedicated KV pages;
 - `num_staging_banks`: ring banks reserved for offloaded layers;
 - `prefetch_distance`: number of layers to prefetch ahead;
+- `uniform_prefetch_distance`: force one distance across offloaded requests
+  for the paper's uniform-distance ablation;
 - `gpu_capacity_bytes`: planner admission/residence budget;
-- `validate_transfers`: debug-only byte-for-byte CPU/GPU validation; it
-  synchronizes and scales with the number of blocks;
+- `validate_transfers`: debug-only byte-for-byte validation of the completed
+  H2D prefix and each layer-local D2H save before its shared staging bank is
+  reused; it synchronizes and scales with the number of blocks;
+- `coalesce_transfers`: merge adjacent pages into DMA runs (default `true`);
 - `solver_backend`: `auto`, `gurobi`, or exact-search fallback;
 - `profile_ewma_alpha`: runtime-profile feedback smoothing;
 - `cpu_cache_bytes`, `nvme_path`, `nvme_bytes`: CPU/NVMe tier budgets.
@@ -96,6 +100,11 @@ Current constraints are enforced at startup:
 - prefix caching disabled.
 - synchronous scheduling (the connector disables async scheduling);
 - uniform full/dense-attention KV page sizes.
+
+`validate_transfers` deliberately excludes the blocks written by the current
+forward from its pre-update H2D comparison. Compiled and eager attention may
+materialize those writes around the Python callback; the same pages are
+validated after the layer-local D2H save instead.
 
 The port does not require a custom attention kernel, but it does require V1
 core changes: per-layer HMA groups, allocator-level staging pages, a

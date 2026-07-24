@@ -25,7 +25,6 @@ class OrbitFlowLayerPipeline:
         self,
         layer_names: Iterable[str],
         *,
-        prefetch_distance: int,
         load: Callable[[LayerTransferAction], None],
         wait: Callable[[LayerTransferAction], None],
         store: Callable[[LayerTransferAction], None],
@@ -35,17 +34,17 @@ class OrbitFlowLayerPipeline:
             raise ValueError("layer_names must not be empty")
         if len(set(names)) != len(names):
             raise ValueError("layer_names must be unique")
-        if prefetch_distance < 0:
-            raise ValueError("prefetch_distance must be non-negative")
         self._layer_names = names
         self._layer_indices = {name: i for i, name in enumerate(names)}
-        self._prefetch_distance = prefetch_distance
         self._load = load
         self._wait = wait
         self._store = store
         self._actions: tuple[LayerTransferAction, ...] = ()
         self._submitted: set[int] = set()
         self._completed: set[int] = set()
+        self._loads_by_trigger: dict[
+            int, tuple[LayerTransferAction, ...]
+        ] = {}
 
     @property
     def layer_names(self) -> tuple[str, ...]:
@@ -56,26 +55,40 @@ class OrbitFlowLayerPipeline:
             request.request_id: frozenset(request.gpu_layers)
             for request in placement.requests
         }
+        active_request_ids = tuple(request_layers)
         self._actions = tuple(
             LayerTransferAction(
                 layer,
-                tuple(
-                    request_id
-                    for request_id, resident_layers in request_layers.items()
-                    if layer not in resident_layers
-                ),
+                active_request_ids,
             )
             for layer in range(len(self._layer_names))
         )
         self._submitted.clear()
         self._completed.clear()
-        self._prefetch_through(self._prefetch_distance)
+        scheduled: dict[int, dict[int, list[str]]] = {}
+        for request in placement.requests:
+            resident = frozenset(request.gpu_layers)
+            for target in range(len(self._layer_names)):
+                if target in resident:
+                    continue
+                trigger = max(0, target - request.prefetch_distance)
+                scheduled.setdefault(trigger, {}).setdefault(target, []).append(
+                    request.request_id
+                )
+        self._loads_by_trigger = {
+            trigger: tuple(
+                LayerTransferAction(target, tuple(request_ids))
+                for target, request_ids in sorted(actions.items())
+            )
+            for trigger, actions in scheduled.items()
+        }
+        self._submit_trigger(0)
 
     def wait_for_layer(self, layer_name: str) -> None:
         layer = self._layer_indices.get(layer_name)
         if layer is None:
             raise KeyError(f"unknown attention layer: {layer_name}")
-        self._prefetch_through(layer + self._prefetch_distance)
+        self._submit_trigger(layer)
         action = self._actions[layer]
         if action.request_ids and layer not in self._completed:
             self._wait(action)
@@ -89,12 +102,9 @@ class OrbitFlowLayerPipeline:
         if action.request_ids:
             self._store(action)
 
-    def _prefetch_through(self, last_layer: int) -> None:
-        if not self._actions:
+    def _submit_trigger(self, trigger: int) -> None:
+        if trigger in self._submitted:
             return
-        last_layer = min(last_layer, len(self._actions) - 1)
-        for layer in range(last_layer + 1):
-            action = self._actions[layer]
-            if action.request_ids and layer not in self._submitted:
-                self._load(action)
-                self._submitted.add(layer)
+        for action in self._loads_by_trigger.get(trigger, ()):
+            self._load(action)
+        self._submitted.add(trigger)

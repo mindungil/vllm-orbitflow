@@ -108,3 +108,51 @@ def test_migration_releases_unused_staging_bank():
     coordinator.migrate_request("r", frozenset(range(5)))
 
     assert coordinator.staging.num_free_blocks == free_before + 1
+
+
+def test_batch_migration_demotes_all_requests_before_promotions():
+    spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    config = KVCacheConfig(
+        num_blocks=42,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec([f"layer.{i}"], spec) for i in range(5)
+        ],
+        orbitflow_num_staging_blocks=18,
+        orbitflow_num_resident_layers=1,
+        orbitflow_num_staging_banks=3,
+    )
+    coordinator = get_kv_cache_coordinator(
+        kv_cache_config=config,
+        max_model_len=256,
+        max_in_flight_tokens=256,
+        use_eagle=False,
+        enable_caching=False,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        pcp_world_size=1,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    assert isinstance(coordinator, OrbitFlowKVCacheCoordinator)
+    promote_initial = frozenset({0, 1, 2, 3})
+    demote_initial = frozenset({0, 1, 2})
+    coordinator.set_request_resident_layers("promote", promote_initial)
+    coordinator.set_request_resident_layers("demote", demote_initial)
+    coordinator.allocate_new_blocks("promote", 48, 48)
+    coordinator.allocate_new_blocks("demote", 48, 48)
+
+    coordinator.migrate_requests(
+        {
+            "promote": frozenset(range(5)),
+            "demote": frozenset({0, 1}),
+        }
+    )
+
+    assert coordinator._resident_layers("promote") == frozenset(range(5))
+    assert coordinator._resident_layers("demote") == frozenset({0, 1})

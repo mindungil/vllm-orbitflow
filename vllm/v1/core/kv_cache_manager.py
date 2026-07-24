@@ -708,6 +708,14 @@ class KVCacheManager:
             raise RuntimeError("OrbitFlow migration is not enabled")
         migrate(request_id, resident_layers)
 
+    def migrate_orbitflow_requests(
+        self, targets: dict[str, frozenset[int]]
+    ) -> None:
+        migrate = getattr(self.coordinator, "migrate_requests", None)
+        if migrate is None:
+            raise RuntimeError("OrbitFlow migration is not enabled")
+        migrate(targets)
+
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()

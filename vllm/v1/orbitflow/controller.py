@@ -53,6 +53,10 @@ class OrbitFlowController:
                     solver_backend=self.config.solver_backend,
                     solver_timeout_ms=self.config.solver_timeout_ms,
                     max_plan_steps=self.config.max_plan_steps,
+                    max_prefetch_distance=self.config.max_prefetch_distance,
+                    uniform_prefetch_distance=(
+                        self.config.uniform_prefetch_distance
+                    ),
                 )
             )
 
@@ -73,12 +77,10 @@ class OrbitFlowController:
     ) -> PlacementReason | None:
         if self.placement is None:
             return PlacementReason.INITIAL
-        if (
-            step - self.placement.created_at_step
-            < self.config.min_replan_interval_steps
-        ):
-            return None
 
+        # Membership and physical-capacity changes affect which block-table
+        # topology is valid, so they must never be delayed by the policy
+        # stability interval.
         request_ids = frozenset(profile.request_id for profile in profiles)
         if request_ids != self._request_ids:
             return PlacementReason.BATCH_CHANGED
@@ -86,6 +88,12 @@ class OrbitFlowController:
             available_gpu_bytes != self.config.gpu_capacity_bytes
         ):
             return PlacementReason.CAPACITY_CHANGED
+
+        if (
+            step - self.placement.created_at_step
+            < self.config.min_replan_interval_steps
+        ):
+            return None
         if actual_tbt_ms is not None:
             predicted = max(
                 (request.predicted_tbt_ms for request in self.placement.requests),

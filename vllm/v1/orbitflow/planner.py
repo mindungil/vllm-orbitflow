@@ -19,6 +19,7 @@ class _Candidate:
     gpu_layers: tuple[int, ...]
     offloaded: tuple[bool, ...]
     gpu_bytes: int
+    prefetch_distance: int
 
 
 class OrbitFlowPlanner:
@@ -71,6 +72,7 @@ class OrbitFlowPlanner:
                 violates_slo=max(
                     0.0, token_time - profile.deposit_ms
                 ) > profile.tbt_slo_ms,
+                prefetch_distance=candidate.prefetch_distance,
             )
             for profile, candidate in zip(active, choices, strict=True)
         )
@@ -144,6 +146,30 @@ class OrbitFlowPlanner:
         }
         for r, options in enumerate(candidates):
             model.addConstr(gp.quicksum(x[r, c] for c in range(len(options))) == 1)
+        if self.config.uniform_prefetch_distance:
+            distances = sorted(
+                {
+                    candidate.prefetch_distance
+                    for options in candidates
+                    for candidate in options
+                    if any(candidate.offloaded)
+                }
+            )
+            selected_distance = {
+                distance: model.addVar(
+                    vtype=GRB.BINARY,
+                    name=f"uniform_distance_{distance}",
+                )
+                for distance in distances
+            }
+            model.addConstr(gp.quicksum(selected_distance.values()) == 1)
+            for r, options in enumerate(candidates):
+                for c, candidate in enumerate(options):
+                    if any(candidate.offloaded):
+                        model.addConstr(
+                            x[r, c]
+                            <= selected_distance[candidate.prefetch_distance]
+                        )
         model.addConstr(
             gp.quicksum(
                 x[r, c] * candidate.gpu_bytes
@@ -189,17 +215,45 @@ class OrbitFlowPlanner:
         layers = self.config.num_layers
         compute_per_layer = max(p.compute_ms for p in profiles) / layers
         stalls = model.addVars(layers, lb=0.0, name="stall")
+        transfer = model.addVars(
+            len(profiles), layers, lb=0.0, name="transfer"
+        )
+        for r, options in enumerate(candidates):
+            profile = profiles[r]
+            for layer in range(layers):
+                cumulative = gp.quicksum(
+                    transfer[r, current]
+                    for current in range(layer + 1)
+                )
+                due = gp.quicksum(
+                    x[r, c] * profile.transfer_ms_per_layer
+                    for c, candidate in enumerate(options)
+                    for target, offloaded in enumerate(candidate.offloaded)
+                    if offloaded and target <= layer
+                )
+                released = gp.quicksum(
+                    x[r, c] * profile.transfer_ms_per_layer
+                    for c, candidate in enumerate(options)
+                    for target, offloaded in enumerate(candidate.offloaded)
+                    if offloaded
+                    and max(
+                        0, target - candidate.prefetch_distance
+                    ) <= layer
+                )
+                model.addConstr(cumulative >= due)
+                model.addConstr(cumulative <= released)
         for layer in range(layers):
             communication = gp.quicksum(
-                x[r, c] * profiles[r].transfer_ms_per_layer
-                for r, options in enumerate(candidates)
-                for c, candidate in enumerate(options)
-                if candidate.offloaded[layer]
+                transfer[r, layer] for r in range(len(profiles))
+            )
+            model.addConstr(
+                communication <= compute_per_layer + stalls[layer]
             )
             if layer == 0:
                 model.addConstr(stalls[layer] >= communication)
             else:
                 model.addConstr(stalls[layer] >= communication - compute_per_layer)
+            model.addConstr(stalls[layer] <= communication)
         token_time = model.addVar(lb=0.0, name="token_time")
         model.addConstr(
             token_time
@@ -241,12 +295,25 @@ class OrbitFlowPlanner:
         candidates: tuple[tuple[_Candidate, ...], ...],
     ) -> tuple[tuple[_Candidate, ...], float, int] | None:
         deadline = time.perf_counter() + self.config.solver_timeout_ms / 1000
-        best: tuple[tuple[float, int], tuple[_Candidate, ...]] | None = None
+        best: tuple[
+            tuple[float, int, int], tuple[_Candidate, ...]
+        ] | None = None
         for chosen in itertools.product(*candidates):
             if time.perf_counter() >= deadline and best is not None:
                 break
             gpu_bytes = sum(candidate.gpu_bytes for candidate in chosen)
             if gpu_bytes > self.config.gpu_capacity_bytes:
+                continue
+            if (
+                self.config.uniform_prefetch_distance
+                and len(
+                    {
+                        candidate.prefetch_distance
+                        for candidate in chosen
+                        if any(candidate.offloaded)
+                    }
+                ) > 1
+            ):
                 continue
             token_time = self._token_time(profiles, chosen)
             violations = sum(
@@ -256,7 +323,8 @@ class OrbitFlowPlanner:
             )
             if violations > self.config.max_slo_violations:
                 continue
-            score = (token_time, gpu_bytes)
+            window = self._placement_window(profiles, chosen)
+            score = (token_time, -window, gpu_bytes)
             if best is None or score < best[0]:
                 best = (score, chosen)
         if best is None:
@@ -274,18 +342,30 @@ class OrbitFlowPlanner:
     ) -> float:
         layers = self.config.num_layers
         compute_per_layer = max(p.compute_ms for p in profiles) / layers
+        pending: list[list[float]] = []
         stalls = 0.0
         for layer in range(layers):
-            communication = sum(
-                profile.transfer_ms_per_layer
-                for profile, candidate in zip(profiles, chosen, strict=True)
-                if candidate.offloaded[layer]
-            )
-            stalls += (
-                communication
-                if layer == 0
-                else max(0.0, communication - compute_per_layer)
-            )
+            for profile, candidate in zip(profiles, chosen, strict=True):
+                for target, offloaded in enumerate(candidate.offloaded):
+                    if not offloaded:
+                        continue
+                    release = max(0, target - candidate.prefetch_distance)
+                    if release == layer:
+                        pending.append(
+                            [float(target), profile.transfer_ms_per_layer]
+                        )
+            pending.sort(key=lambda job: job[0])
+            due = sum(job[1] for job in pending if job[0] <= layer)
+            if due > 0:
+                stalls += due
+                pending = [job for job in pending if job[0] > layer]
+            budget = compute_per_layer
+            while pending and budget > 0:
+                copied = min(pending[0][1], budget)
+                pending[0][1] -= copied
+                budget -= copied
+                if pending[0][1] <= 1e-12:
+                    pending.pop(0)
         return compute_per_layer * layers + stalls
 
     def _candidates(self, profile: RequestProfile) -> tuple[_Candidate, ...]:
@@ -304,7 +384,15 @@ class OrbitFlowPlanner:
                 gpu_layers=gpu_layers,
                 offloaded=offloaded,
                 gpu_bytes=len(gpu_layers) * profile.kv_bytes_per_layer,
+                prefetch_distance=(stride - 1 if any(offloaded) else 0),
             )
+            if (
+                any(offloaded)
+                and self.config.max_prefetch_distance is not None
+                and candidate.prefetch_distance
+                > self.config.max_prefetch_distance
+            ):
+                continue
             # The widest stride is the paper's representative for a given
             # offload count and provides the largest overlap window.
             by_offload_count[layers - len(gpu_layers)] = candidate
