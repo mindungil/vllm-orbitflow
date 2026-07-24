@@ -26,6 +26,10 @@ tools/orbitflow/run_with_nvidia_userspace.sh .venv/bin/python \
   results/orbitflow/{baseline,uniform,request-wise}.json
 ```
 
+The comparator accepts repeated files for each mode and reports medians, so a
+completed campaign can also be summarized with
+`results/orbitflow/seq-{baseline,uniform,request-wise}-r*.json`.
+
 Use at least three independent repetitions per mode, rotate treatment order,
 and report medians plus the raw JSON. The default `varied` prompt pattern uses
 request-specific, seed-controlled token IDs; `repeated` exists only for legacy
@@ -40,10 +44,13 @@ near-tie even for a fully resident request. A valid run must pass transfer
 validation, contain no NaNs/errors, and use the same model, seed, prompts,
 sampling parameters, and eager/compiled mode across treatments.
 
-The July 2026 RTX PRO 6000 Blackwell checkpoint is not a positive performance
-result yet. On six mixed 8K/16K/32K prompts with 24 output tokens and 30% GPU
-memory utilization, baseline reached 18.96 output tok/s while the current
-request-wise implementation reached roughly 7.2--8.5 output tok/s and had
-higher TBT. These numbers are retained as a regression target; they must not
-be presented as evidence for the paper's performance claim. The main measured
-bottlenecks are full-context D2H saves and placement churn as requests finish.
+Pass `--request-tbt-slos 300,400,600` to cycle heterogeneous per-request SLOs;
+the values are forwarded in each request's KV-transfer metadata and are also
+used to score measured violations. Baseline mode records the same SLOs without
+forwarding connector metadata.
+
+The isolated July 2026 RTX PRO 6000 Blackwell checkpoint is recorded in
+[RESULTS.md](RESULTS.md). Request-wise distance selection improved output
+throughput by 15.1% and median TBT by 25.6% over the uniform-distance ablation,
+but remained 27.5% below stock vLLM throughput. Treat this as evidence for the
+policy ablation, not as an absolute offloading performance win.
