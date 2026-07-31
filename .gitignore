@@ -205,3 +205,8 @@ benchmarks/*.json
 # Linting
 actionlint
 shellcheck*/
+scripts/nsys/
+scripts/output/
+
+# Ignore any directory whose name ends with .ipynb and all its contents
+**/*.ipynb/

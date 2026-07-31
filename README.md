@@ -1,140 +1,269 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/source/assets/logos/vllm-logo-text-dark.png">
-    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/source/assets/logos/vllm-logo-text-light.png" width=55%>
-  </picture>
-</p>
+# OrbitFlow Benchmark Script README
 
-<h3 align="center">
-Easy, fast, and cheap LLM serving for everyone
-</h3>
+This guide explains how to use `run_orbitflow.sh` to execute vLLM benchmarks for specific prefetch methods, traces, and SLO ratios.
 
-<p align="center">
-| <a href="https://docs.vllm.ai"><b>Documentation</b></a> | <a href="https://vllm.ai"><b>Blog</b></a> | <a href="https://arxiv.org/abs/2309.06180"><b>Paper</b></a> | <a href="https://discord.gg/jz7wjKhh6g"><b>Discord</b></a> | <a href="https://x.com/vllm_project"><b>Twitter/X</b></a> | <a href="https://slack.vllm.ai"><b>Developer Slack</b></a> |
-</p>
+## Overview
 
----
+The script automates benchmarking with `orbitflow.py`. It loops over:
 
-*Latest News* 🔥
-- [2024/12] vLLM joins [pytorch ecosystem](https://pytorch.org/blog/vllm-joins-pytorch)! Easy, Fast, and Cheap LLM Serving for Everyone!
-- [2024/11] We hosted [the seventh vLLM meetup](https://lu.ma/h0qvrajz) with Snowflake! Please find the meetup slides from vLLM team [here](https://docs.google.com/presentation/d/1e3CxQBV3JsfGp30SwyvS3eM_tW-ghOhJ9PAJGK6KR54/edit?usp=sharing), and Snowflake team [here](https://docs.google.com/presentation/d/1qF3RkDAbOULwz9WK5TOltt2fE9t6uIc_hVNLFAaQX6A/edit?usp=sharing).
-- [2024/10] We have just created a developer slack ([slack.vllm.ai](https://slack.vllm.ai)) focusing on coordinating contributions and discussing features. Please feel free to join us there!
-- [2024/10] Ray Summit 2024 held a special track for vLLM! Please find the opening talk slides from the vLLM team [here](https://docs.google.com/presentation/d/1B_KQxpHBTRa_mDF-tR6i8rWdOU5QoTZNcEg2MKZxEHM/edit?usp=sharing). Learn more from the [talks](https://www.youtube.com/playlist?list=PLzTswPQNepXl6AQwifuwUImLPFRVpksjR) from other vLLM contributors and users!
-- [2024/09] We hosted [the sixth vLLM meetup](https://lu.ma/87q3nvnh) with NVIDIA! Please find the meetup slides [here](https://docs.google.com/presentation/d/1wrLGwytQfaOTd5wCGSPNhoaW3nq0E-9wqyP7ny93xRs/edit?usp=sharing).
-- [2024/07] We hosted [the fifth vLLM meetup](https://lu.ma/lp0gyjqr) with AWS! Please find the meetup slides [here](https://docs.google.com/presentation/d/1RgUD8aCfcHocghoP3zmXzck9vX3RCI9yfUAB2Bbcl4Y/edit?usp=sharing).
-- [2024/07] In partnership with Meta, vLLM officially supports Llama 3.1 with FP8 quantization and pipeline parallelism! Please check out our blog post [here](https://blog.vllm.ai/2024/07/23/llama31.html).
-- [2024/06] We hosted [the fourth vLLM meetup](https://lu.ma/agivllm) with Cloudflare and BentoML! Please find the meetup slides [here](https://docs.google.com/presentation/d/1iJ8o7V2bQEi0BFEljLTwc5G1S10_Rhv3beed5oB0NJ4/edit?usp=sharing).
-- [2024/04] We hosted [the third vLLM meetup](https://robloxandvllmmeetup2024.splashthat.com/) with Roblox! Please find the meetup slides [here](https://docs.google.com/presentation/d/1A--47JAK4BJ39t954HyTkvtfwn0fkqtsL8NGFuslReM/edit?usp=sharing).
-- [2024/01] We hosted [the second vLLM meetup](https://lu.ma/ygxbpzhl) with IBM! Please find the meetup slides [here](https://docs.google.com/presentation/d/12mI2sKABnUw5RBWXDYY-HtHth4iMSNcEoQ10jDQbxgA/edit?usp=sharing).
-- [2023/10] We hosted [the first vLLM meetup](https://lu.ma/first-vllm-meetup) with a16z! Please find the meetup slides [here](https://docs.google.com/presentation/d/1QL-XPFXiFpDBh86DbEegFXBXFXjix4v032GhShbKf3s/edit?usp=sharing).
-- [2023/08] We would like to express our sincere gratitude to [Andreessen Horowitz](https://a16z.com/2023/08/30/supporting-the-open-source-ai-community/) (a16z) for providing a generous grant to support the open-source development and research of vLLM.
-- [2023/06] We officially released vLLM! FastChat-vLLM integration has powered [LMSYS Vicuna and Chatbot Arena](https://chat.lmsys.org) since mid-April. Check out our [blog post](https://vllm.ai).
+- **SLO ratios**: Latency scaling factors (e.g., 1.5).
+- **Experiments**: Named groups (e.g., `TestBestAndWorst`).
+- **Methods**: Prefetch strategies (e.g., `Ours`, `FlexGen`, `DistNSingle`) from `supported_methods.json`.
+- **Traces**: Workload inputs (e.g., `test_shortshort_enough`).
 
----
-## About
-vLLM is a fast and easy-to-use library for LLM inference and serving.
+## Prerequisites
+1. **Environment**:
+   
+   - Python 3.11 with vLLM 0.6.6.
+   - CUDA GPU version 12.1.
 
-vLLM is fast with:
+2. **Directory Structure**:
 
-- State-of-the-art serving throughput
-- Efficient management of attention key and value memory with **PagedAttention**
-- Continuous batching of incoming requests
-- Fast model execution with CUDA/HIP graph
-- Quantizations: [GPTQ](https://arxiv.org/abs/2210.17323), [AWQ](https://arxiv.org/abs/2306.00978), INT4, INT8, and FP8.
-- Optimized CUDA kernels, including integration with FlashAttention and FlashInfer.
-- Speculative decoding
-- Chunked prefill
+   - Root: `$HOME/vllm` (adjust `ROOT` if needed).
+   - Files:
+      - `benchmark/scripts/supported_methods.json`: Method CLI args.
+      - `examples/orbitflow.py`: Benchmark script.
+      - `configs/logging_template.json`: Logging config.
+      - `benchmark/selected_traces/test_best_worst/*.json`: Trace files.
+      - `benchmark/data_analysis/profiling/extract_profiled_results.py`: Profiling script.
 
-**Performance benchmark**: We include a performance benchmark at the end of [our blog post](https://blog.vllm.ai/2024/09/05/perf-update.html). It compares the performance of vLLM against other LLM serving engines ([TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM), [SGLang](https://github.com/sgl-project/sglang) and [LMDeploy](https://github.com/InternLM/lmdeploy)). The implementation is under [nightly-benchmarks folder](.buildkite/nightly-benchmarks/) and you can [reproduce](https://github.com/vllm-project/vllm/issues/8176) this benchmark using our one-click runnable script.
+3. **Install Dependencies**:
 
-vLLM is flexible and easy to use with:
+   ```bash
+   pip install vllm
+   ```
 
-- Seamless integration with popular Hugging Face models
-- High-throughput serving with various decoding algorithms, including *parallel sampling*, *beam search*, and more
-- Tensor parallelism and pipeline parallelism support for distributed inference
-- Streaming outputs
-- OpenAI-compatible API server
-- Support NVIDIA GPUs, AMD CPUs and GPUs, Intel CPUs and GPUs, PowerPC CPUs, TPU, and AWS Neuron.
-- Prefix caching support
-- Multi-lora support
+## Script Configuration
 
-vLLM seamlessly supports most popular open-source models on HuggingFace, including:
-- Transformer-like LLMs (e.g., Llama)
-- Mixture-of-Expert LLMs (e.g., Mixtral, Deepseek-V2 and V3)
-- Embedding Models (e.g. E5-Mistral)
-- Multi-modal LLMs (e.g., LLaVA)
-
-Find the full list of supported models [here](https://docs.vllm.ai/en/latest/models/supported_models.html).
-
-## Getting Started
-
-Install vLLM with `pip` or [from source](https://vllm.readthedocs.io/en/latest/getting_started/installation.html#build-from-source):
+Edit the **CONSTANTS** section in `run_orbitflow.sh`:
 
 ```bash
-pip install vllm
+export CUDA_VISIBLE_DEVICES=0
+export VLLM_CONFIGURE_LOGGING=1
+export NUM_LAYERS=32  # e.g., 32 for LLaMa3-8B, 80 for LLaMa3-70B
+LOGGING_LEVEL=CRITICAL  # DEBUG, INFO, WARNING, ERROR, CRITICAL
+ROOT="$HOME/vllm"
+MODEL_PATH="meta-llama/Meta-Llama-3.1-8B-Instruct"  # Or use local path: "$HOME/models/llama-3.1-8b-instruct"
+profiled_path="$HOME/vllm/benchmark/scripts/profiling_data/profiled_results_A6000.json"
+FIGURE_ONLY="${1:-0}"  # 0: Run benchmarks + plot, 1: Plot only
+
+EXP_LIST=(paper_main_exp)
+METHOD_LIST=(Ours)
+TRACE_LIST=(both_dyn_veryhigh_bs2)  # Trace basenames
+TRACE_CFG_DIR="${ROOT}/benchmark/selected_traces"
+SLO_RATIO_LIST=(1.5)  # e.g., 1.5, 2.0
 ```
 
-Visit our [documentation](https://vllm.readthedocs.io/en/latest/) to learn more.
-- [Installation](https://vllm.readthedocs.io/en/latest/getting_started/installation.html)
-- [Quickstart](https://vllm.readthedocs.io/en/latest/getting_started/quickstart.html)
-- [Supported Models](https://vllm.readthedocs.io/en/latest/models/supported_models.html)
+- **EXP_LIST**: Experiment names.
+- **METHOD_LIST**: Public methods from `supported_methods.json`.
+- **TRACE_LIST**: Trace files (without `.json`) in `TRACE_CFG_DIR`.
+- **SLO_RATIO_LIST**: SLO ratios.
+- **MODEL_PATH**: Path to model (e.g., LLaMa3-8B).
+- **NUM_LAYERS**: Model layers (e.g., 32 for LLaMa3-8B).
+- **profiled_path**: Path to profiling data (see Generating Profiled Data).
 
-## Contributing
+## Creating Custom Traces
 
-We welcome and value any contributions and collaborations.
-Please check out [CONTRIBUTING.md](./CONTRIBUTING.md) for how to get involved.
+You may create your own trace files to simulate specific workloads or existing traces we made. Place them in `TRACE_CFG_DIR` (e.g., `benchmark/selected_traces/test_best_worst/`) and list their basenames (without `.json`) in `TRACE_LIST`.
 
-## Sponsors
+### Trace Format
 
-vLLM is a community project. Our compute resources for development and testing are supported by the following organizations. Thank you for your support!
+Trace files are JSON objects with the following structure:
 
-<!-- Note: Please sort them in alphabetical order. -->
-<!-- Note: Please keep these consistent with docs/source/community/sponsors.md -->
+- **batch_size**: Integer, number of requests processed together.
+- **max_model_len**: Integer, maximum sequence length the model supports.
+- **num_gpu_blocks_override**: Integer, number of GPU memory blocks to use.
+- **arrival_pattern**: String, defines request arrival distribution (e.g., `BimodalArrival(l1=0.16,l2=0.1,p=0.7,max=888)`).
+- **vocab**: (You may ignore this one). Array of integers, vocabulary range for token generation.
+- **peak_batch_blocks**: Integer, maximum GPU blocks needed for the batch.
+- **requests**: Object mapping request IDs to details:
+   - **category**: String, request type (e.g., `C2_IN3680-4496_OUT4-32`).
+   - **input_length**: Integer, number of input tokens.
+   - **output_length**: Integer, number of output tokens.
+   - **arrival_time**: Integer, time (in arbitrary units) when the request arrives.
+   - **sched_time**: Integer, time when the request is scheduled.
+   - **wait_time**: Integer, time difference between arrival and scheduling.
 
-- a16z
-- AMD
-- Anyscale
-- AWS
-- Crusoe Cloud
-- Databricks
-- DeepInfra
-- Dropbox
-- Google Cloud
-- Lambda Lab
-- Nebius
-- NVIDIA
-- Replicate
-- Roblox
-- RunPod
-- Sequoia Capital
-- Skywork AI
-- Trainy
-- UC Berkeley
-- UC San Diego
-- ZhenFund
+**Example Trace** (`example_trace.json`):
 
-We also have an official fundraising venue through [OpenCollective](https://opencollective.com/vllm). We plan to use the fund to support the development, maintenance, and adoption of vLLM.
-
-## Citation
-
-If you use vLLM for your research, please cite our [paper](https://arxiv.org/abs/2309.06180):
-```bibtex
-@inproceedings{kwon2023efficient,
-  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
-  author={Woosuk Kwon and Zhuohan Li and Siyuan Zhuang and Ying Sheng and Lianmin Zheng and Cody Hao Yu and Joseph E. Gonzalez and Hao Zhang and Ion Stoica},
-  booktitle={Proceedings of the ACM SIGOPS 29th Symposium on Operating Systems Principles},
-  year={2023}
+```json
+{
+  "batch_size": 4,
+  "max_model_len": 32384,
+  "num_gpu_blocks_override": 1664,
+  "arrival_pattern": "BimodalArrival(l1=0.16087516087516088,l2=0.1,p=0.7,max=888)",
+  "vocab": [200, 30000],
+  "peak_batch_blocks": 4459,
+  "requests": {
+    "request_0": {
+      "category": "C2_IN3680-4496_OUT4-32",
+      "input_length": 3705,
+      "output_length": 27,
+      "arrival_time": 0,
+      "sched_time": 0,
+      "wait_time": 0
+    },
+    "request_1": {
+      "category": "C2_IN448-560_OUT4-32",
+      "input_length": 545,
+      "output_length": 22,
+      "arrival_time": 4,
+      "sched_time": 4,
+      "wait_time": 0
+    }
+  }
 }
 ```
 
-## Contact Us
+- Create traces manually or with a script to match your workload.
+- Validate JSON syntax before running.
 
-* For technical questions and feature requests, please use Github issues or discussions.
-* For discussing with fellow users, please use Discord.
-* For coordinating contributions and development, please use Slack.
-* For security disclosures, please use Github's security advisory feature.
-* For collaborations and partnerships, please contact us at vllm-questions AT lists.berkeley.edu.
+## Generating Profiled Data
 
-## Media Kit
+To generate the `profiled_path` file (e.g., `profiled_results_A6000.json`), use the `extract_profiled_results.py` script located at `${HOME}/vllm/benchmark/data_analysis/profiling/extract_profiled_results.py`. This script processes two CSV files generated from benchmarks using the `NoPrefetch` and `NextLayer` methods to create profiling data tailored to your GPU and model.
 
-* If you wish to use vLLM's logo, please refer to [our media kit repo](https://github.com/vllm-project/media-kit).
+### Steps to Generate Profiled Data
+
+1. **Run Benchmarks for `NoPrefetch` and `NextLayer`**:
+
+   - Configure `run_orbitflow.sh` with `METHOD_LIST=(NoPrefetch NextLayer)` and `TRACE_LIST=(profile_trace)`.
+   - Ensure the trace file `$HOME/vllm/benchmark/selected_traces/profile/profile_trace.json` exists.
+
+   - Execute the script to generate CSV outputs with profiling trace:
+
+      ```bash
+      ./run_orbitflow.sh 0
+      ```
+
+   - Find the CSV files in `${ROOT}/outputs/benchmark/${EXP}/slo${SLO}/${METHOD}/${TRACE}/outputs.csv`.
+
+2. **Run the Profiling Script**:
+
+   - Use the CSV files from `NoPrefetch` and `NextLayer` runs as inputs.
+
+   - Example command:
+
+      ```bash
+      python $HOME/vllm/benchmark/data_analysis/profiling/extract_profiled_results.py \
+      ${ROOT}/outputs/benchmark/paper_main_exp/slo1.5/NoPrefetch/profile_trace/outputs.csv \
+      ${ROOT}/outputs/benchmark/paper_main_exp/slo1.5/NextLayer/profile_trace/outputs.csv \
+      --out ${ROOT}/benchmark/scripts/profiling_data/profiled_results_A6000.json
+      ```
+
+   - The script outputs a JSON file (e.g., `profiled_results_A6000.json`) containing linear fit parameters (`A`, `B`, `R2`) for `NoPrefetch` and `Communication` (NextLayer).
+
+3. **Update `run_orbitflow.sh`**:
+
+   - Set `profiled_path` to the generated JSON file path (e.g., `$HOME/vllm/benchmark/scripts/profiling_data/profiled_results_A6000.json`).
+
+## KV Placement Methods
+
+The following methods from `supported_methods.json` are available:
+
+- **Flexgen**: FlexGen-based prefetching strategy.
+- **NoPrefetch**: Disables prefetching entirely.
+- **NextLayer**: Prefetches only the immediate next layer.
+- **Static1/2/4/8**: Static prefetching with fixed distances (1, 2, 4, or 8 layers ahead).
+
+- **Ours**:
+
+   - **Description**: Uses a solver to dynamically determine the exact number of layers to offload to the CPU for each request, optimizing resource allocation based on workload demands.
+
+   - **Configuration**:
+
+      ```json
+      {
+        "Ours": [
+          "--prefetch-mode", "solver",
+          "--prefetch-distance", "1",
+          "--flattened-cache", "true",
+          "--merge-prefetch-buffer", "true",
+          "--pause-and-resume",
+          "--enable-deposit"
+        ]
+      }
+      ```
+
+- **OursUniformSolver**:
+
+   - **Description**: Employs a solver but offloads a fixed number of layers to the CPU for each request, ensuring uniform resource allocation across requests.
+
+   - **Configuration**:
+
+      ```json
+      {
+        "OursUniformSolver": [
+          "--prefetch-mode", "solver",
+          "--prefetch-distance", "1",
+          "--flattened-cache", "true",
+          "--merge-prefetch-buffer", "true",
+          "--pause-and-resume",
+          "--enable-deposit",
+          "--uniform-solver"
+        ]
+      }
+      ```
+
+- **DistNSingle**:
+
+   - **Description**: Uses a heuristic approach (no solver) to determine the number of layers to offload to the CPU, providing a simpler, less computationally intensive method.
+
+   - **Configuration**:
+
+      ```json
+      {
+        "DistNSingle": [
+          "--prefetch-mode", "distn_single",
+          "--prefetch-distance", "1",
+          "--flattened-cache", "true",
+          "--merge-prefetch-buffer", "true"
+        ]
+      }
+      ```
+
+Add or modify these methods in `supported_methods.json`, ensuring valid `orbitflow.py` arguments.
+
+## Running the Script
+
+1. **Set Permissions**:
+
+   ```bash
+   chmod +x run_orbitflow.sh
+   ```
+
+2. **Run**:
+
+   - Run benchmarks:
+
+      ```bash
+      ./run_orbitflow.sh 0
+      ```
+
+   - Skip execution:
+
+      ```bash
+      ./run_orbitflow.sh 1
+      ```
+
+3. **Output**:
+   Saved in:
+
+   ```
+   ${ROOT}/outputs/benchmark/${EXP}/slo${SLO}/${METHOD}/${TRACE}/
+   ```
+
+   - `outputs.log`: Benchmark log.
+   - `vllm_msg.log`: vLLM log.
+   - `outputs.csv`: Results (if generated).
+   - `logging_cfg.json`: Per-run logging config.
+
+4. **Example**:
+   Run `Ours` with SLO=1.5, trace `test_shortshort_enough`:
+
+   - Set `METHOD_LIST=(Ours)`, `SLO_RATIO_LIST=(1.5)`, `TRACE_LIST=(test_shortshort_enough)`.
+
+   - Execute:
+
+      ```bash
+      ./run_orbitflow.sh 0
+      ```
