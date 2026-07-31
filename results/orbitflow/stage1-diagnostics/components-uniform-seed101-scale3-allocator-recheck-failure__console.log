@@ -1,0 +1,170 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+WARNING 07-27 17:29:09 [vllm.py:1310] KV connector OrbitFlowConnector requires PIECEWISE CUDA graph mode due to layerwise async operations that cannot be captured in CUDA graphs. Overriding cudagraph_mode from FULL_AND_PIECEWISE to PIECEWISE.
+WARNING 07-27 17:29:11 [system_utils.py:157] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+(EngineCore pid=1293288) Failed to get device capability: SM 12.x requires CUDA >= 12.9.
+(EngineCore pid=1293288) Failed to get device capability: SM 12.x requires CUDA >= 12.9.
+(EngineCore pid=1293288) Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+(EngineCore pid=1293288) Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:00<00:00,  3.12it/s]
+(EngineCore pid=1293288) Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:00<00:00,  2.98it/s]
+(EngineCore pid=1293288) Loading safetensors checkpoint shards:  75% Completed | 3/4 [00:01<00:00,  2.95it/s]
+(EngineCore pid=1293288) Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:01<00:00,  4.04it/s]
+(EngineCore pid=1293288) Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:01<00:00,  3.58it/s]
+(EngineCore pid=1293288) 
+(EngineCore pid=1293288) WARNING 07-27 17:29:25 [base.py:195] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+(EngineCore pid=1293288) 2026-07-27 17:29:25,299 - INFO - autotuner.py:651 - flashinfer.jit: [Autotuner]: Autotuning process starts ...
+(EngineCore pid=1293288) 2026-07-27 17:29:25,340 - INFO - autotuner.py:674 - flashinfer.jit: [Autotuner]: Autotuning process ends
+(EngineCore pid=1293288) WARNING 07-27 17:29:25 [kernel_warmup.py:199] No FlashInfer autotune cache entries found.Falling back to default tactics.
+(EngineCore pid=1293288) Capturing CUDA graphs (PIECEWISE):   0%|          | 0/4 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 4/4 [00:00<00:00, 40.23it/s]
+(EngineCore pid=1293288) WARNING 07-27 17:29:28 [base.py:195] Initializing KVConnectorBase_V1. This API is experimental and subject to change in the future as we iterate the design.
+WARNING 07-27 17:29:28 [input_processor.py:282] Passing raw prompts to InputProcessor is deprecated and will be removed in v0.18. You should instead pass the outputs of Renderer.render_cmpl() or Renderer.render_chat().
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307] EngineCore encountered a fatal error.
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307] Traceback (most recent call last):
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1298, in run_engine_core
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     engine_core.run_busy_loop()
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1343, in run_busy_loop
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     self._process_engine_step()
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1382, in _process_engine_step
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     outputs, model_executed = self.step_fn()
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]                               ^^^^^^^^^^^^^^
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 558, in step
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/sched/scheduler.py", line 423, in schedule
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     self.kv_cache_manager.migrate_orbitflow_requests(
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/kv_cache_manager.py", line 620, in migrate_orbitflow_requests
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     migrate(targets)
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/kv_cache_coordinator.py", line 525, in migrate_requests
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     permanent = self.block_pool.get_new_blocks(len(virtual))
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/block_pool.py", line 554, in get_new_blocks
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307]     raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+(EngineCore pid=1293288) ERROR 07-27 18:28:26 [core.py:1307] ValueError: Cannot get 2265 free blocks from the pool
+ERROR 07-27 18:28:26 [async_llm.py:704] AsyncLLM output_handler failed.
+ERROR 07-27 18:28:26 [async_llm.py:704] Traceback (most recent call last):
+ERROR 07-27 18:28:26 [async_llm.py:704]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 660, in output_handler
+ERROR 07-27 18:28:26 [async_llm.py:704]     outputs = await engine_core.get_output_async()
+ERROR 07-27 18:28:26 [async_llm.py:704]               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ERROR 07-27 18:28:26 [async_llm.py:704]   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core_client.py", line 1061, in get_output_async
+ERROR 07-27 18:28:26 [async_llm.py:704]     raise self._format_exception(outputs) from None
+ERROR 07-27 18:28:26 [async_llm.py:704] vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.
+(EngineCore pid=1293288) Process EngineCore:
+(EngineCore pid=1293288) Traceback (most recent call last):
+(EngineCore pid=1293288)   File "/usr/lib/python3.12/multiprocessing/process.py", line 314, in _bootstrap
+(EngineCore pid=1293288)     self.run()
+(EngineCore pid=1293288)   File "/usr/lib/python3.12/multiprocessing/process.py", line 108, in run
+(EngineCore pid=1293288)     self._target(*self._args, **self._kwargs)
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1309, in run_engine_core
+(EngineCore pid=1293288)     raise e
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1298, in run_engine_core
+(EngineCore pid=1293288)     engine_core.run_busy_loop()
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1343, in run_busy_loop
+(EngineCore pid=1293288)     self._process_engine_step()
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 1382, in _process_engine_step
+(EngineCore pid=1293288)     outputs, model_executed = self.step_fn()
+(EngineCore pid=1293288)                               ^^^^^^^^^^^^^^
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core.py", line 558, in step
+(EngineCore pid=1293288)     scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+(EngineCore pid=1293288)                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/sched/scheduler.py", line 423, in schedule
+(EngineCore pid=1293288)     self.kv_cache_manager.migrate_orbitflow_requests(
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/kv_cache_manager.py", line 620, in migrate_orbitflow_requests
+(EngineCore pid=1293288)     migrate(targets)
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/kv_cache_coordinator.py", line 525, in migrate_requests
+(EngineCore pid=1293288)     permanent = self.block_pool.get_new_blocks(len(virtual))
+(EngineCore pid=1293288)                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+(EngineCore pid=1293288)   File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/core/block_pool.py", line 554, in get_new_blocks
+(EngineCore pid=1293288)     raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+(EngineCore pid=1293288) ValueError: Cannot get 2265 free blocks from the pool
+Traceback (most recent call last):
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 876, in <module>
+    main()
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 814, in main
+    asyncio.run(run_streaming_trace(args, lengths, manifest))
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 696, in run_streaming_trace
+    requests = await asyncio.gather(
+               ^^^^^^^^^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/benchmarks/orbitflow/benchmark_long_context.py", line 647, in collect
+    async for output in engine.generate(
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 579, in generate
+    out = q.get_nowait() or await q.get()
+                            ^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/output_processor.py", line 85, in get
+    raise output
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/async_llm.py", line 660, in output_handler
+    outputs = await engine_core.get_output_async()
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/data/mjgil/vllm-orbitflow-v0.25.1/vllm/v1/engine/core_client.py", line 1061, in get_output_async
+    raise self._format_exception(outputs) from None
+vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.

@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "defer_tp4": true,
+  "output_root": "results/orbitflow/stage1-campaign",
+  "defaults": {
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "revision": "d10aef7999a2b5ba950ab3974312feeedbfe0b77",
+    "stream_token_trace": true,
+    "prompt_pattern": "varied",
+    "gpu_memory_utilization": 0.3,
+    "vllm_kv_cache_gb": 12,
+    "cpu_cache_gb": 64,
+    "gpu_capacity_gb": 12,
+    "num_staging_banks": 4,
+    "prefetch_distance": 3,
+    "max_num_batched_tokens": 16384,
+    "solver_backend": "highs",
+    "solver_timeout_ms": 1500,
+    "min_migration_remaining_tokens": 0
+  },
+  "cases": [
+    {
+      "suite": "calibration",
+      "name": "resident-v1",
+      "args": {
+        "mode": "baseline",
+        "num_prompts": 1,
+        "output_len": 1024,
+        "max_model_len": 73728,
+        "tbt_slo_ms": 100000
+      },
+      "matrix": {
+        "prompt_lengths": [1024, 8192, 32768, 65536],
+        "seed": [101, 202, 303]
+      }
+    },
+    {
+      "suite": "calibration-tp2",
+      "name": "resident-v1",
+      "args": {
+        "mode": "baseline",
+        "tensor_parallel_size": 2,
+        "num_prompts": 1,
+        "output_len": 1024,
+        "max_model_len": 73728,
+        "tbt_slo_ms": 100000
+      },
+      "matrix": {
+        "prompt_lengths": [1024, 8192, 32768, 65536],
+        "seed": [101, 202, 303]
+      }
+    },
+    {
+      "suite": "calibration-tp1-kv16",
+      "name": "resident-v1",
+      "args": {
+        "mode": "baseline",
+        "vllm_kv_cache_gb": 16,
+        "gpu_capacity_gb": 16,
+        "num_prompts": 1,
+        "output_len": 1024,
+        "max_model_len": 131072,
+        "tbt_slo_ms": 100000
+      },
+      "matrix": {
+        "prompt_lengths": [1024, 8192, 32768, 65536],
+        "seed": [101, 202, 303]
+      }
+    },
+    {
+      "suite": "calibration-tp4",
+      "name": "resident-v1",
+      "args": {
+        "mode": "baseline",
+        "tensor_parallel_size": 4,
+        "num_prompts": 1,
+        "output_len": 1024,
+        "max_model_len": 73728,
+        "tbt_slo_ms": 100000
+      },
+      "matrix": {
+        "prompt_lengths": [1024, 8192, 32768, 65536],
+        "seed": [101, 202, 303]
+      }
+    },
+    {
+      "suite": "correctness",
+      "name": "stock-control",
+      "args": {
+        "mode": "baseline",
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 0.05,
+        "num_prompts": 8,
+        "output_len": 8,
+        "arrival_rate_rpm": 600,
+        "arrival_cv": 1,
+        "max_model_len": 8192,
+        "max_num_seqs": 4,
+        "enforce_eager": true,
+        "tbt_slo_ms": 40
+      },
+      "matrix": {"tensor_parallel_size": [1, 2, 4], "seed": [101]}
+    },
+    {
+      "suite": "correctness",
+      "name": "orbitflow-validated",
+      "args": {
+        "mode": "request-wise",
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 0.05,
+        "num_prompts": 8,
+        "output_len": 8,
+        "arrival_rate_rpm": 600,
+        "arrival_cv": 1,
+        "max_model_len": 8192,
+        "max_num_seqs": 4,
+        "enforce_eager": true,
+        "tbt_slo_ms": 40,
+        "enable_token_deposit": true,
+        "token_deposit_slo_ratio": 2.5,
+        "validate_transfers": true
+      },
+      "matrix": {"tensor_parallel_size": [1, 2, 4], "seed": [101]}
+    },
+    {
+      "suite": "correctness",
+      "name": "pause-stock-control",
+      "args": {
+        "mode": "baseline",
+        "prompt_lengths": "4096",
+        "num_prompts": 2,
+        "output_len": 16,
+        "arrival_rate_rpm": 60,
+        "arrival_cv": 0.1,
+        "max_model_len": 8192,
+        "max_num_seqs": 2,
+        "enforce_eager": true,
+        "tbt_slo_ms": 0.001
+      },
+      "matrix": {"tensor_parallel_size": [1, 2, 4], "seed": [101]}
+    },
+    {
+      "suite": "correctness",
+      "name": "pause-transaction",
+      "args": {
+        "mode": "request-wise",
+        "prompt_lengths": "4096",
+        "num_prompts": 2,
+        "output_len": 16,
+        "arrival_rate_rpm": 600,
+        "arrival_cv": 0.1,
+        "max_model_len": 8192,
+        "max_num_seqs": 2,
+        "enforce_eager": true,
+        "tbt_slo_ms": 0.001,
+        "validate_transfers": true,
+        "min_replan_interval_steps": 1
+      },
+      "matrix": {"tensor_parallel_size": [1, 2, 4], "seed": [101]}
+    },
+    {
+      "suite": "headline",
+      "name": "all-policies",
+      "args": {
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_cv": 1,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp1.json"
+      },
+      "matrix": {
+        "mode": ["baseline", "native-offload", "dynamic-heuristic"],
+        "arrival_rate_rpm": [150],
+        "slo_scale": [1.5],
+        "seed": [101, 202, 303]
+      }
+    },
+    {
+      "suite": "components",
+      "name": "placement",
+      "args": {
+        "no_pause_resume": true,
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp1.json",
+        "slo_scale": 1.5
+      },
+      "matrix": {"mode": ["uniform", "request-wise"], "seed": [101, 202, 303]}
+    },
+    {
+      "suite": "components",
+      "name": "pause-resume",
+      "args": {
+        "mode": "request-wise",
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp1.json",
+        "slo_scale": 1.5
+      },
+      "matrix": {"seed": [101, 202, 303]}
+    },
+    {
+      "suite": "components",
+      "name": "token-deposit",
+      "args": {
+        "mode": "request-wise",
+        "enable_token_deposit": true,
+        "token_deposit_slo_ratio": 2.5,
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp1.json",
+        "slo_scale": 1.5
+      },
+      "matrix": {"seed": [101, 202, 303]}
+    },
+    {
+      "suite": "components-loose",
+      "name": "token-deposit",
+      "args": {
+        "mode": "request-wise",
+        "enable_token_deposit": true,
+        "token_deposit_slo_ratio": 2.5,
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp1.json",
+        "slo_scale": 3.5
+      },
+      "matrix": {"seed": [101, 202, 303]}
+    },
+    {
+      "suite": "port-acceptance-tp",
+      "name": "orbitflow-tp2",
+      "args": {
+        "mode": "request-wise",
+        "enable_token_deposit": true,
+        "token_deposit_slo_ratio": 2.5,
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_scale": 1.5,
+        "tensor_parallel_size": 2,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp2.json"
+      },
+      "matrix": {"seed": [101]}
+    },
+    {
+      "suite": "port-acceptance-tp",
+      "name": "orbitflow-tp4",
+      "args": {
+        "mode": "request-wise",
+        "enable_token_deposit": true,
+        "token_deposit_slo_ratio": 2.5,
+        "trace_file": "benchmarks/orbitflow/traces/trace_mix4_all.json",
+        "trace_length_scale": 3,
+        "num_prompts": 39,
+        "max_model_len": 98304,
+        "max_num_seqs": 4,
+        "arrival_rate_rpm": 150,
+        "arrival_cv": 1,
+        "slo_scale": 1.5,
+        "tensor_parallel_size": 4,
+        "slo_profile_file": "benchmarks/orbitflow/profiles/blackwell-v1-llama31-8b-tp4.json"
+      },
+      "matrix": {"seed": [101]}
+    }
+  ]
+}

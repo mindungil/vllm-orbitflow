@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "profile_id": "blackwell-v1-llama31-70b-tp2-kv12g-per-rank-20260729",
+  "a_seconds_per_token": 1.0692227453922954e-07,
+  "b_seconds": 0.051529572485427964,
+  "r_squared": 0.9891491507326248,
+  "observations": 6132,
+  "fit_target": "inter_token_seconds",
+  "fit_predictor": "prompt_tokens_plus_generated_token_index",
+  "model": "NousResearch/Meta-Llama-3.1-70B-Instruct",
+  "model_revision": "d50656ee28e2c2906d317cbbb6fcb55eb4055a84",
+  "vllm_git_commit": "ea493c68778f7cbe3c5ceb609a4a9b0bbeb180fb",
+  "tensor_parallel_size": 2,
+  "vllm_kv_cache_gb": 12,
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "prompt_lengths": [
+    1024,
+    8192,
+    32768,
+    65536
+  ],
+  "output_length": 512,
+  "seeds": [
+    101,
+    202,
+    303
+  ],
+  "source_result_sha256": {
+    "calibration-70b-tp2__resident-v1__prompt_lengths-1024__seed-101.json": "988248119dd1710889f38f31c2e17f5f0d8ebfe1875dc4380e386e720d5a6a76",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-1024__seed-202.json": "f49d9545f4e6e03e1c3bb63da2a8b550e36e44d0d85121252c353f3c87f815c9",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-1024__seed-303.json": "977fab8319062b9dd51c69e20e816116749b980104abadb3be145a867b95e88d",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-32768__seed-101.json": "629cfd4f8096080146fbbf7139245295f297baa52171369c18a4e28c249ac2ac",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-32768__seed-202.json": "6ce2cad1698c3d108f8912d54f81c630846dc642e84b2764e02ab1e7acee9ef8",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-32768__seed-303.json": "37e6800dd64fc34c4fa216b6faf96e1f4b26201438356184149a3aa4fc0aeaa2",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-65536__seed-101.json": "7c7ad038a82fc8771fdf3c47846abce23f1251204e8167f53aee5fa3ba5974f8",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-65536__seed-202.json": "5e061ef2533534a8ccd46e97a50fb7e7736c43ddb5a29ef187c69147f695af21",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-65536__seed-303.json": "9178388030449f893c85cf262e535a63c61bc0596cd0e2edb3a9a7cf5f765f8c",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-8192__seed-101.json": "b09fb9435859f69b3dc0c4bc12b6756ba24c8dcb49ddc2bc06bb789a68a13901",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-8192__seed-202.json": "718cde38252bfa8368ed532755e0d308e965c2c10f487a0a06eac980777501a9",
+    "calibration-70b-tp2__resident-v1__prompt_lengths-8192__seed-303.json": "badededb5a102baa00dc37d7c38bfedca79572a0ab0a9fd1d7c60b0d0611c61e"
+  }
+}

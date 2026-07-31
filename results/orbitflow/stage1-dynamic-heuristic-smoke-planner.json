@@ -1,0 +1,965 @@
+{
+  "async_planning": true,
+  "enable_pause_resume": false,
+  "events": [
+    {
+      "duration_ms": 0.324234,
+      "epoch": 1,
+      "event": "solve",
+      "monotonic_ns": 597612362468077,
+      "reason": "INITIAL",
+      "status": "ok",
+      "step": 1,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.422872,
+      "epoch": 2,
+      "event": "solve",
+      "monotonic_ns": 597612363066632,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 2,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597612363114223,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 2,
+      "thread": "MainThread"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597612549888368,
+      "request_count": 1,
+      "target_step": 2,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597612549935328,
+      "reason": "BATCH_CHANGED",
+      "request_count": 4,
+      "target_step": 3,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.993364,
+      "epoch": 3,
+      "event": "solve",
+      "monotonic_ns": 597612551500227,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 3,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597612678475059,
+      "target_step": 3,
+      "thread": "MainThread",
+      "wait_ms": 0.002564
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597612678524403,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 4,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.971041,
+      "epoch": 4,
+      "event": "solve",
+      "monotonic_ns": 597612681418610,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 4,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597613169627433,
+      "request_count": 4,
+      "target_step": 4,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597613169673342,
+      "reason": "BATCH_CHANGED",
+      "request_count": 4,
+      "target_step": 5,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.697713,
+      "epoch": 5,
+      "event": "solve",
+      "monotonic_ns": 597613171513553,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 5,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597613733328631,
+      "target_step": 5,
+      "thread": "MainThread",
+      "wait_ms": 0.003345
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597613733376512,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 6,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.319623,
+      "epoch": 6,
+      "event": "solve",
+      "monotonic_ns": 597613735906544,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 6,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597614225230677,
+      "target_step": 6,
+      "thread": "MainThread",
+      "wait_ms": 0.002765
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597614225274492,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 7,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.306683,
+      "epoch": 7,
+      "event": "solve",
+      "monotonic_ns": 597614227620279,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 7,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597614718077065,
+      "target_step": 7,
+      "thread": "MainThread",
+      "wait_ms": 0.002023
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597614718121412,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 8,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.29089,
+      "epoch": 8,
+      "event": "solve",
+      "monotonic_ns": 597614720441921,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 8,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597615210231710,
+      "target_step": 8,
+      "thread": "MainThread",
+      "wait_ms": 0.002493
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597615210276848,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 9,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.303028,
+      "epoch": 9,
+      "event": "solve",
+      "monotonic_ns": 597615212589284,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 9,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597615703698327,
+      "target_step": 9,
+      "thread": "MainThread",
+      "wait_ms": 0.002224
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597615703741792,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 10,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.301345,
+      "epoch": 10,
+      "event": "solve",
+      "monotonic_ns": 597615706120879,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 10,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597616200072801,
+      "target_step": 10,
+      "thread": "MainThread",
+      "wait_ms": 0.002394
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597616200124929,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 11,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.295778,
+      "epoch": 11,
+      "event": "solve",
+      "monotonic_ns": 597616202560060,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 11,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597616696786333,
+      "target_step": 11,
+      "thread": "MainThread",
+      "wait_ms": 0.002413
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597616696833264,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 12,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.282508,
+      "epoch": 12,
+      "event": "solve",
+      "monotonic_ns": 597616699296937,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 12,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597617196440892,
+      "target_step": 12,
+      "thread": "MainThread",
+      "wait_ms": 0.002283
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597617196489325,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 13,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.297109,
+      "epoch": 13,
+      "event": "solve",
+      "monotonic_ns": 597617199081399,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 13,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597617691173624,
+      "target_step": 13,
+      "thread": "MainThread",
+      "wait_ms": 0.002214
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597617691217470,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 14,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.295787,
+      "epoch": 14,
+      "event": "solve",
+      "monotonic_ns": 597617693692730,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 14,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597618186932961,
+      "target_step": 14,
+      "thread": "MainThread",
+      "wait_ms": 0.002794
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597618186976236,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 15,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.298822,
+      "epoch": 15,
+      "event": "solve",
+      "monotonic_ns": 597618188629497,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 15,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597618681852834,
+      "target_step": 15,
+      "thread": "MainThread",
+      "wait_ms": 0.002293
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597618681896570,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 16,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.300004,
+      "epoch": 16,
+      "event": "solve",
+      "monotonic_ns": 597618684308645,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 16,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597619177195770,
+      "target_step": 16,
+      "thread": "MainThread",
+      "wait_ms": 0.002584
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597619177242359,
+      "reason": "EXPIRED",
+      "request_count": 4,
+      "target_step": 17,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.282978,
+      "epoch": 17,
+      "event": "solve",
+      "monotonic_ns": 597619179514486,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 17,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597619672851544,
+      "request_count": 4,
+      "target_step": 17,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597619672894197,
+      "reason": "BATCH_CHANGED",
+      "request_count": 3,
+      "target_step": 18,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.353163,
+      "epoch": 18,
+      "event": "solve",
+      "monotonic_ns": 597619675108057,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 18,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597620090333506,
+      "target_step": 18,
+      "thread": "MainThread",
+      "wait_ms": 0.002243
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597620090375960,
+      "reason": "EXPIRED",
+      "request_count": 3,
+      "target_step": 19,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.345522,
+      "epoch": 19,
+      "event": "solve",
+      "monotonic_ns": 597620092604721,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 19,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597620506256159,
+      "request_count": 3,
+      "target_step": 19,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597620506297430,
+      "reason": "BATCH_CHANGED",
+      "request_count": 2,
+      "target_step": 20,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.820792,
+      "epoch": 20,
+      "event": "solve",
+      "monotonic_ns": 597620508846791,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 20,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597620683239321,
+      "request_count": 2,
+      "target_step": 20,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597620683277428,
+      "reason": "BATCH_CHANGED",
+      "request_count": 1,
+      "target_step": 21,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.78275,
+      "epoch": 21,
+      "event": "solve",
+      "monotonic_ns": 597620684491532,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 21,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597620685904605,
+      "target_step": 21,
+      "thread": "MainThread",
+      "wait_ms": 0.002404
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597620685928941,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 22,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.738524,
+      "epoch": 22,
+      "event": "solve",
+      "monotonic_ns": 597620687583004,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 22,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597620935112776,
+      "request_count": 1,
+      "target_step": 22,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597620935150222,
+      "reason": "BATCH_CHANGED",
+      "request_count": 1,
+      "target_step": 23,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.79585,
+      "epoch": 23,
+      "event": "solve",
+      "monotonic_ns": 597620936493139,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 23,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621076209582,
+      "target_step": 23,
+      "thread": "MainThread",
+      "wait_ms": 0.001563
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621076249902,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 24,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.542081,
+      "epoch": 24,
+      "event": "solve",
+      "monotonic_ns": 597621077430146,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 24,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621210937226,
+      "target_step": 24,
+      "thread": "MainThread",
+      "wait_ms": 0.001623
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621210974952,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 25,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.361661,
+      "epoch": 25,
+      "event": "solve",
+      "monotonic_ns": 597621212121056,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 25,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621345391822,
+      "target_step": 25,
+      "thread": "MainThread",
+      "wait_ms": 0.001532
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621345430821,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 26,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.505146,
+      "epoch": 26,
+      "event": "solve",
+      "monotonic_ns": 597621346173972,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 26,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621479936734,
+      "target_step": 26,
+      "thread": "MainThread",
+      "wait_ms": 0.001682
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621479977134,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 27,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.781047,
+      "epoch": 27,
+      "event": "solve",
+      "monotonic_ns": 597621481464708,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 27,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621614683577,
+      "target_step": 27,
+      "thread": "MainThread",
+      "wait_ms": 0.001873
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621614722936,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 28,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.780968,
+      "epoch": 28,
+      "event": "solve",
+      "monotonic_ns": 597621616238341,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 28,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621749596178,
+      "target_step": 28,
+      "thread": "MainThread",
+      "wait_ms": 0.001713
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621749634756,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 29,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.776962,
+      "epoch": 29,
+      "event": "solve",
+      "monotonic_ns": 597621751208278,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 29,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597621887110999,
+      "target_step": 29,
+      "thread": "MainThread",
+      "wait_ms": 0.001693
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597621887148986,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 30,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.781909,
+      "epoch": 30,
+      "event": "solve",
+      "monotonic_ns": 597621888570100,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 30,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622022630678,
+      "target_step": 30,
+      "thread": "MainThread",
+      "wait_ms": 0.001643
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622022668404,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 31,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.783661,
+      "epoch": 31,
+      "event": "solve",
+      "monotonic_ns": 597622024173324,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 31,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622157831119,
+      "target_step": 31,
+      "thread": "MainThread",
+      "wait_ms": 0.001543
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622157869146,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 32,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.783801,
+      "epoch": 32,
+      "event": "solve",
+      "monotonic_ns": 597622158919736,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 32,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622292964531,
+      "target_step": 32,
+      "thread": "MainThread",
+      "wait_ms": 0.001703
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622293006633,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 33,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.781899,
+      "epoch": 33,
+      "event": "solve",
+      "monotonic_ns": 597622294459475,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 33,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622428104311,
+      "target_step": 33,
+      "thread": "MainThread",
+      "wait_ms": 0.001773
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622428142639,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 34,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.787156,
+      "epoch": 34,
+      "event": "solve",
+      "monotonic_ns": 597622429611525,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 34,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622563357672,
+      "target_step": 34,
+      "thread": "MainThread",
+      "wait_ms": 0.001953
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622563395259,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 35,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.774859,
+      "epoch": 35,
+      "event": "solve",
+      "monotonic_ns": 597622564428463,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 35,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622698477664,
+      "target_step": 35,
+      "thread": "MainThread",
+      "wait_ms": 0.001512
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622698514418,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 36,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.776331,
+      "epoch": 36,
+      "event": "solve",
+      "monotonic_ns": 597622699997205,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 36,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 597622833485207,
+      "target_step": 36,
+      "thread": "MainThread",
+      "wait_ms": 0.001863
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622833522353,
+      "reason": "EXPIRED",
+      "request_count": 1,
+      "target_step": 37,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.769831,
+      "epoch": 37,
+      "event": "solve",
+      "monotonic_ns": 597622834993892,
+      "reason": "EXPIRED",
+      "status": "ok",
+      "step": 37,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 597622969317002,
+      "request_count": 1,
+      "target_step": 37,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 597622969345705,
+      "reason": "BATCH_CHANGED",
+      "request_count": 0,
+      "target_step": 38,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.030626,
+      "epoch": 38,
+      "event": "solve",
+      "monotonic_ns": 597622969565674,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 38,
+      "thread": "orbitflow-planner_0"
+    }
+  ],
+  "planning_policy": "dynamic_heuristic",
+  "schema_version": 1
+}

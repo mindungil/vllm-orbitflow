@@ -1,0 +1,121 @@
+{
+  "checks": [
+    {
+      "name": "git_head",
+      "observed": "2b2513a1d1b62d91f5e737cd41552dc919105591",
+      "passed": true
+    },
+    {
+      "name": "stage1_branch",
+      "observed": "orbitflow-v1-stage1-faithful",
+      "passed": true
+    },
+    {
+      "name": "upstream_base_is_ancestor",
+      "observed": "752a3a504485790a2e8491cacbb35c137339ad34",
+      "passed": true
+    },
+    {
+      "name": "clean_worktree",
+      "observed": [
+        " M results/orbitflow/stage1-campaign/environment__correctness.json"
+      ],
+      "passed": true
+    },
+    {
+      "name": "vendored_trace_sha256",
+      "observed": "4ce13ff431d8c491d21a5ae413079b0b9e9e8fcd8416dc5129077bd32af69876",
+      "passed": true
+    },
+    {
+      "name": "pinned_model_snapshot",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "name": "torch_cuda_available",
+      "observed": "13.0",
+      "passed": true
+    },
+    {
+      "name": "gpu_selection",
+      "observed": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_count",
+      "observed": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_architecture",
+      "observed": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_memory",
+      "observed": [
+        "0, GPU-763106e6-eab2-e066-2f4c-beb5f9fb4097, 580.173.02, 97887",
+        "1, GPU-39fe3eb2-b0b5-a594-b18b-c4409d4c8880, 580.173.02, 97887",
+        "2, GPU-ba106a1e-ad32-dd16-0408-f1809158018b, 580.173.02, 97887",
+        "3, GPU-2d1d7cc1-fa08-713e-3434-1fa448d1c557, 580.173.02, 97887"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_compute_idle",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "name": "kernel_userspace_driver_match",
+      "observed": {
+        "kernel": "580.173.02",
+        "override_root": null,
+        "userspace": [
+          "580.173.02",
+          "580.173.02",
+          "580.173.02",
+          "580.173.02"
+        ]
+      },
+      "passed": true
+    },
+    {
+      "name": "flashinfer_sampler_disabled",
+      "observed": "0",
+      "passed": true
+    }
+  ],
+  "created_at_utc": "2026-07-28T13:59:11.446513+00:00",
+  "expected": {
+    "branch": "orbitflow-v1-stage1-faithful",
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "model_revision": "d10aef7999a2b5ba950ab3974312feeedbfe0b77",
+    "selected_gpu_indices": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "upstream_base": "752a3a504485790a2e8491cacbb35c137339ad34",
+    "vllm_version": "0.25.2.dev6+gc27c9a193"
+  },
+  "passed": true,
+  "schema_version": 1
+}

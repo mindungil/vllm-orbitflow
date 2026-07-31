@@ -1,0 +1,103 @@
+{
+  "checks": [
+    {
+      "name": "git_head",
+      "observed": "bfe8092d5ea3a06c39406a75338ffa66c93ad47b",
+      "passed": true
+    },
+    {
+      "name": "stage1_branch",
+      "observed": "orbitflow-v1-stage1-faithful",
+      "passed": true
+    },
+    {
+      "name": "upstream_base_is_ancestor",
+      "observed": "752a3a504485790a2e8491cacbb35c137339ad34",
+      "passed": true
+    },
+    {
+      "name": "clean_worktree",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "name": "vendored_trace_sha256",
+      "observed": "4ce13ff431d8c491d21a5ae413079b0b9e9e8fcd8416dc5129077bd32af69876",
+      "passed": true
+    },
+    {
+      "name": "pinned_model_snapshot",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "name": "torch_cuda_available",
+      "observed": "13.0",
+      "passed": true
+    },
+    {
+      "name": "gpu_count",
+      "observed": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_architecture",
+      "observed": [
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_memory",
+      "observed": [
+        "580.173.02, 97887",
+        "580.173.02, 97887",
+        "580.173.02, 97887",
+        "580.173.02, 97887"
+      ],
+      "passed": true
+    },
+    {
+      "name": "gpu_compute_idle",
+      "observed": [],
+      "passed": true
+    },
+    {
+      "name": "kernel_userspace_driver_match",
+      "observed": {
+        "kernel": "580.173.02",
+        "override_root": null,
+        "userspace": [
+          "580.173.02",
+          "580.173.02",
+          "580.173.02",
+          "580.173.02"
+        ]
+      },
+      "passed": true
+    },
+    {
+      "name": "flashinfer_sampler_disabled",
+      "observed": "0",
+      "passed": true
+    }
+  ],
+  "created_at_utc": "2026-07-27T13:07:17.163534+00:00",
+  "expected": {
+    "branch": "orbitflow-v1-stage1-faithful",
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "model_revision": "d10aef7999a2b5ba950ab3974312feeedbfe0b77",
+    "upstream_base": "752a3a504485790a2e8491cacbb35c137339ad34",
+    "vllm_version": "0.25.2.dev6+gc27c9a193"
+  },
+  "passed": true,
+  "schema_version": 1
+}

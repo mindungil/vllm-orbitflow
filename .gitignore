@@ -214,6 +214,9 @@ cython_debug/
 
 # Results
 *.csv
+/results/orbitflow/stage1-campaign/
+/results/orbitflow/stage1-70b-campaign/
+/results/orbitflow/stage1-environment.json
 
 # Python pickle files
 *.pkl

@@ -1,0 +1,77 @@
+{
+  "config": {
+    "cpu_cache_gb": 8.0,
+    "disable_transfer_coalescing": false,
+    "enable_token_deposit": true,
+    "enforce_eager": false,
+    "gpu_capacity_gb": 0.14,
+    "gpu_memory_utilization": 0.3,
+    "max_model_len": 8192,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 64,
+    "max_slo_violations": 1,
+    "min_migration_remaining_tokens": 32,
+    "min_replan_interval_steps": 16,
+    "mode": "request-wise",
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "num_prompts": 1,
+    "num_resident_layers": 16,
+    "num_staging_banks": 4,
+    "num_staging_blocks": null,
+    "nvme_gb": 0,
+    "nvme_path": null,
+    "output": "results/orbitflow/v0251-token-deposit-offload-validated.json",
+    "output_len": 4,
+    "prefetch_distance": 3,
+    "prompt_lengths": "2048",
+    "prompt_pattern": "varied",
+    "request_tbt_slos": null,
+    "seed": 17,
+    "solver_backend": "search",
+    "solver_timeout_ms": 200,
+    "tbt_slo_ms": 500.0,
+    "tensor_parallel_size": 1,
+    "token_deposit_slo_ratio": 1.0,
+    "validate_transfers": true
+  },
+  "e2e_ms": {
+    "median": 2209.185815998353,
+    "p95": 2209.185815998353
+  },
+  "elapsed_s": 2.2192884089890867,
+  "generated_tokens": 4,
+  "mean_tbt_ms": {
+    "median": 469.33427165883285,
+    "p95": 469.33427165883285
+  },
+  "mode": "request-wise",
+  "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+  "output_token_throughput": 1.8023795302125916,
+  "prompt_tokens": 2048,
+  "requests": [
+    {
+      "e2e_ms": 2209.185815998353,
+      "mean_tbt_ms": 469.33427165883285,
+      "output_sha256": "f2eb147f640935c6d2a3ebd7e7743d1b898eff29e3a6fdea80e8b9d7477b373f",
+      "output_token_ids": [
+        24,
+        319,
+        197,
+        197
+      ],
+      "output_tokens": 4,
+      "prompt_tokens": 2048,
+      "request_id": "0",
+      "tbt_slo_ms": 500.0,
+      "ttft_ms": 811.1169338226318,
+      "violates_tbt_slo": false
+    }
+  ],
+  "schema_version": 1,
+  "tbt_slo_violations": 0,
+  "total_token_throughput": 924.6206989990595,
+  "ttft_ms": {
+    "median": 811.1169338226318,
+    "p95": 811.1169338226318
+  }
+}

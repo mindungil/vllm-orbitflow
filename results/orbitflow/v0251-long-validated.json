@@ -1,0 +1,182 @@
+{
+  "config": {
+    "cpu_cache_gb": 64.0,
+    "disable_transfer_coalescing": false,
+    "enforce_eager": false,
+    "gpu_capacity_gb": 8.0,
+    "gpu_memory_utilization": 0.3,
+    "max_model_len": 65536,
+    "max_num_batched_tokens": 16384,
+    "max_num_seqs": 64,
+    "max_slo_violations": 6,
+    "min_migration_remaining_tokens": 32,
+    "min_replan_interval_steps": 16,
+    "mode": "request-wise",
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "num_prompts": 6,
+    "num_resident_layers": 16,
+    "num_staging_banks": 4,
+    "num_staging_blocks": null,
+    "output": "results/orbitflow/v0251-long-validated.json",
+    "output_len": 8,
+    "prefetch_distance": 3,
+    "prompt_lengths": "8192,16384,32768",
+    "prompt_pattern": "varied",
+    "request_tbt_slos": "300,400,600",
+    "seed": 17,
+    "solver_backend": "auto",
+    "solver_timeout_ms": 200,
+    "tbt_slo_ms": 400.0,
+    "tensor_parallel_size": 1,
+    "validate_transfers": true
+  },
+  "e2e_ms": {
+    "median": 62771.757000504294,
+    "p95": 72462.17447925301
+  },
+  "elapsed_s": 74.53648874099599,
+  "generated_tokens": 48,
+  "mean_tbt_ms": {
+    "median": 6911.272929644578,
+    "p95": 7395.164976393322
+  },
+  "mode": "request-wise",
+  "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+  "output_token_throughput": 0.6439798924093859,
+  "prompt_tokens": 114688,
+  "requests": [
+    {
+      "e2e_ms": 39505.510223971214,
+      "mean_tbt_ms": 5532.7196761416935,
+      "output_sha256": "93f3290a2881fac0fbd0c39f6ab37d1cf347d8fd09a8ec308ba6f092ef30203e",
+      "output_token_ids": [
+        5809,
+        62,
+        5809,
+        62,
+        5809,
+        62,
+        5809,
+        62
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 8192,
+      "request_id": "0",
+      "tbt_slo_ms": 300.0,
+      "ttft_ms": 797.6281642913818,
+      "violates_tbt_slo": true
+    },
+    {
+      "e2e_ms": 54723.64242898766,
+      "mean_tbt_ms": 7421.601487714464,
+      "output_sha256": "2e1569cafeac32794f84e087b6f0daa44000dda773c7d79b570155a436cb2c0d",
+      "output_token_ids": [
+        7370,
+        3862,
+        509,
+        3862,
+        8892,
+        587,
+        3862,
+        509
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 16384,
+      "request_id": "1",
+      "tbt_slo_ms": 400.0,
+      "ttft_ms": 2782.440185546875,
+      "violates_tbt_slo": true
+    },
+    {
+      "e2e_ms": 60700.184918008745,
+      "mean_tbt_ms": 7315.855442429893,
+      "output_sha256": "ffb7f1f834af4b406346c0452db09ed507970b518fc7f67b70f5f53a460e311a",
+      "output_token_ids": [
+        121,
+        5809,
+        62,
+        5809,
+        62,
+        5809,
+        62,
+        5809
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 32768,
+      "request_id": "2",
+      "tbt_slo_ms": 600.0,
+      "ttft_ms": 10275.214672088623,
+      "violates_tbt_slo": true
+    },
+    {
+      "e2e_ms": 64843.329082999844,
+      "mean_tbt_ms": 7130.03823757338,
+      "output_sha256": "b0fc6362bb97732274a3bb6be081f478034abda78cbc93f1602f79b60bdcd40a",
+      "output_token_ids": [
+        7370,
+        3862,
+        18244,
+        33573,
+        3862,
+        18244,
+        33573,
+        3862
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 8192,
+      "request_id": "3",
+      "tbt_slo_ms": 300.0,
+      "ttft_ms": 15715.47555923462,
+      "violates_tbt_slo": true
+    },
+    {
+      "e2e_ms": 68614.75577100646,
+      "mean_tbt_ms": 6692.507621715777,
+      "output_sha256": "ffb1c4f29c1b9215c9c54d75e0ea67842dbe9eefb6c8ae91bae73adb0404a4ab",
+      "output_token_ids": [
+        77,
+        3862,
+        1029,
+        3862,
+        5964,
+        276,
+        3862,
+        1029
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 16384,
+      "request_id": "4",
+      "tbt_slo_ms": 400.0,
+      "ttft_ms": 22549.045085906982,
+      "violates_tbt_slo": true
+    },
+    {
+      "e2e_ms": 73744.64738200186,
+      "mean_tbt_ms": 5002.262324859787,
+      "output_sha256": "24695b6d16c942f504c52a7c30cedafebacad2fc0df3e29d1f278d089250d95b",
+      "output_token_ids": [
+        319,
+        197,
+        197,
+        78191,
+        319,
+        197,
+        197,
+        78191
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 32768,
+      "request_id": "5",
+      "tbt_slo_ms": 600.0,
+      "ttft_ms": 39511.00134849548,
+      "violates_tbt_slo": true
+    }
+  ],
+  "schema_version": 1,
+  "tbt_slo_violations": 6,
+  "total_token_throughput": 1539.3266028225687,
+  "ttft_ms": {
+    "median": 12995.345115661621,
+    "p95": 35270.51228284836
+  }
+}

@@ -1,0 +1,104 @@
+{
+  "config": {
+    "cpu_cache_gb": 64,
+    "disable_transfer_coalescing": false,
+    "enable_token_deposit": false,
+    "enforce_eager": false,
+    "gpu_capacity_gb": null,
+    "gpu_memory_utilization": 0.25,
+    "max_model_len": 8192,
+    "max_num_batched_tokens": 8192,
+    "max_num_seqs": 8,
+    "max_slo_violations": 0,
+    "min_migration_remaining_tokens": 32,
+    "min_replan_interval_steps": 16,
+    "mode": "baseline",
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "num_prompts": 2,
+    "num_resident_layers": 16,
+    "num_staging_banks": 3,
+    "num_staging_blocks": null,
+    "nvme_gb": 0,
+    "nvme_path": null,
+    "output": "results/orbitflow/v0251-qwen25-7b-baseline.json",
+    "output_len": 8,
+    "prefetch_distance": 2,
+    "prompt_lengths": "4096",
+    "prompt_pattern": "varied",
+    "request_tbt_slos": null,
+    "reuse_rounds": 1,
+    "seed": 53,
+    "solver_backend": "auto",
+    "solver_timeout_ms": 100,
+    "stream_token_trace": false,
+    "tbt_slo_ms": 1000.0,
+    "tensor_parallel_size": 1,
+    "token_deposit_slo_ratio": 1.0,
+    "validate_transfers": false
+  },
+  "e2e_ms": {
+    "median": 414.9745402683038,
+    "p95": 421.493371707038
+  },
+  "elapsed_s": 0.43370872898958623,
+  "generated_tokens": 16,
+  "mean_tbt_ms": {
+    "median": 22.266826430235856,
+    "p95": 32.137860057160395
+  },
+  "mode": "baseline",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "output_token_throughput": 36.89111823337126,
+  "prompt_tokens": 8192,
+  "requests": [
+    {
+      "e2e_ms": 422.2176863113418,
+      "mean_tbt_ms": 33.23464157126312,
+      "output_sha256": "24f5f198a7ddf2e1e065903de4b3fa9a56056ff583c3e4f4f81a63705d05f312",
+      "output_token_ids": [
+        220,
+        16,
+        15,
+        15,
+        4,
+        220,
+        16,
+        15
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 4096,
+      "request_id": "0",
+      "tbt_slo_ms": 1000.0,
+      "ttft_ms": 189.5751953125,
+      "violates_tbt_slo": false
+    },
+    {
+      "e2e_ms": 407.73139422526583,
+      "mean_tbt_ms": 11.299011289208595,
+      "output_sha256": "0d7e09faa107a6cca193080e806857a4341260038d50607435d89897631608c9",
+      "output_token_ids": [
+        90783,
+        198,
+        220,
+        16,
+        15,
+        15,
+        4,
+        220
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 4096,
+      "request_id": "1",
+      "tbt_slo_ms": 1000.0,
+      "ttft_ms": 328.63831520080566,
+      "violates_tbt_slo": false
+    }
+  ],
+  "schema_version": 1,
+  "tbt_slo_violations": 0,
+  "total_token_throughput": 18925.143653719457,
+  "ttft_ms": {
+    "median": 259.10675525665283,
+    "p95": 321.6851592063904
+  }
+}

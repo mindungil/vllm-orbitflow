@@ -1,0 +1,79 @@
+{
+  "config": {
+    "cpu_cache_gb": 64,
+    "disable_transfer_coalescing": false,
+    "enforce_eager": false,
+    "gpu_capacity_gb": null,
+    "gpu_memory_utilization": 0.25,
+    "max_model_len": 8448,
+    "max_num_batched_tokens": 8192,
+    "max_num_seqs": 4,
+    "max_slo_violations": 0,
+    "min_migration_remaining_tokens": 32,
+    "min_replan_interval_steps": 16,
+    "mode": "baseline",
+    "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+    "num_prompts": 1,
+    "num_resident_layers": 16,
+    "num_staging_banks": 3,
+    "num_staging_blocks": null,
+    "nvme_gb": 0,
+    "nvme_path": null,
+    "output": "results/orbitflow/v0251-nvme-baseline.json",
+    "output_len": 8,
+    "prefetch_distance": 2,
+    "prompt_lengths": "8192",
+    "prompt_pattern": "varied",
+    "request_tbt_slos": null,
+    "seed": 53,
+    "solver_backend": "auto",
+    "solver_timeout_ms": 100,
+    "tbt_slo_ms": 100,
+    "tensor_parallel_size": 1,
+    "validate_transfers": false
+  },
+  "e2e_ms": {
+    "median": 461.62923000520095,
+    "p95": 461.62923000520095
+  },
+  "elapsed_s": 0.48877042601816356,
+  "generated_tokens": 8,
+  "mean_tbt_ms": {
+    "median": 12.08150143169665,
+    "p95": 12.08150143169665
+  },
+  "mode": "baseline",
+  "model": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+  "output_token_throughput": 16.367602404206647,
+  "prompt_tokens": 8192,
+  "requests": [
+    {
+      "e2e_ms": 461.62923000520095,
+      "mean_tbt_ms": 12.08150143169665,
+      "output_sha256": "93f3290a2881fac0fbd0c39f6ab37d1cf347d8fd09a8ec308ba6f092ef30203e",
+      "output_token_ids": [
+        5809,
+        62,
+        5809,
+        62,
+        5809,
+        62,
+        5809,
+        62
+      ],
+      "output_tokens": 8,
+      "prompt_tokens": 8192,
+      "request_id": "0",
+      "tbt_slo_ms": 100,
+      "ttft_ms": 403.89299392700195,
+      "violates_tbt_slo": false
+    }
+  ],
+  "schema_version": 1,
+  "tbt_slo_violations": 0,
+  "total_token_throughput": 16776.79246431181,
+  "ttft_ms": {
+    "median": 403.89299392700195,
+    "p95": 403.89299392700195
+  }
+}

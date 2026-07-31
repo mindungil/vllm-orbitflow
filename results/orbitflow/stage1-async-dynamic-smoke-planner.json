@@ -1,0 +1,189 @@
+{
+  "async_planning": true,
+  "events": [
+    {
+      "duration_ms": 0.577598,
+      "epoch": 1,
+      "event": "solve",
+      "monotonic_ns": 596506999149645,
+      "reason": "INITIAL",
+      "status": "ok",
+      "step": 1,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596507093516183,
+      "reason": "BATCH_CHANGED",
+      "request_count": 4,
+      "target_step": 3,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 3.09691,
+      "epoch": 2,
+      "event": "solve",
+      "monotonic_ns": 596507094900169,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 3,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 596507108470719,
+      "target_step": 3,
+      "thread": "MainThread",
+      "wait_ms": 0.001763
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596507575370075,
+      "reason": "BATCH_CHANGED",
+      "request_count": 4,
+      "target_step": 5,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.894394,
+      "epoch": 3,
+      "event": "solve",
+      "monotonic_ns": 596507578345756,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 5,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 596508060691390,
+      "target_step": 5,
+      "thread": "MainThread",
+      "wait_ms": 0.003034
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596513000786730,
+      "reason": "BATCH_CHANGED",
+      "request_count": 3,
+      "target_step": 18,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 5.484899,
+      "epoch": 4,
+      "event": "solve",
+      "monotonic_ns": 596513006961333,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 18,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 596513418814663,
+      "target_step": 18,
+      "thread": "MainThread",
+      "wait_ms": 0.002794
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596513830714675,
+      "reason": "BATCH_CHANGED",
+      "request_count": 2,
+      "target_step": 20,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 4.085831,
+      "epoch": 5,
+      "event": "solve",
+      "monotonic_ns": 596513835269512,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 20,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "event": "stale",
+      "monotonic_ns": 596514009259860,
+      "request_count": 2,
+      "target_step": 20,
+      "thread": "MainThread"
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596514009303435,
+      "reason": "BATCH_CHANGED",
+      "request_count": 1,
+      "target_step": 21,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 1.413861,
+      "epoch": 6,
+      "event": "solve",
+      "monotonic_ns": 596514011057090,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 21,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 596514012328429,
+      "target_step": 21,
+      "thread": "MainThread",
+      "wait_ms": 0.001652
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596514273187822,
+      "reason": "BATCH_CHANGED",
+      "request_count": 1,
+      "target_step": 23,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.773429,
+      "epoch": 7,
+      "event": "solve",
+      "monotonic_ns": 596514274747098,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 23,
+      "thread": "orbitflow-planner_0"
+    },
+    {
+      "blocked": false,
+      "event": "consume",
+      "monotonic_ns": 596514530651892,
+      "target_step": 23,
+      "thread": "MainThread",
+      "wait_ms": 0.001792
+    },
+    {
+      "event": "submit",
+      "monotonic_ns": 596518061405908,
+      "reason": "BATCH_CHANGED",
+      "request_count": 0,
+      "target_step": 38,
+      "thread": "MainThread"
+    },
+    {
+      "duration_ms": 0.035613,
+      "epoch": 8,
+      "event": "solve",
+      "monotonic_ns": 596518061683461,
+      "reason": "BATCH_CHANGED",
+      "status": "ok",
+      "step": 38,
+      "thread": "orbitflow-planner_0"
+    }
+  ],
+  "schema_version": 1
+}
