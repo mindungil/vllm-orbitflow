@@ -125,6 +125,7 @@ class Scheduler(SchedulerInterface):
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
+        self._orbitflow_migrated_req_ids: set[str] = set()
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
@@ -294,6 +295,7 @@ class Scheduler(SchedulerInterface):
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+        self._skip_zero_block_ids: set[int] = set()
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
         )
@@ -395,6 +397,66 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        self._orbitflow_paused_req_ids: set[str] = set()
+        # Inspect the connector class before resolving the bound hook. Generic
+        # Mock/proxy connectors synthesize arbitrary attributes via
+        # ``__getattr__`` and must not accidentally opt into OrbitFlow.
+        prepare_orbitflow = None
+        if (
+            self.connector is not None
+            and getattr(type(self.connector), "prepare_orbitflow_placement", None)
+            is not None
+        ):
+            prepare_orbitflow = self.connector.prepare_orbitflow_placement
+        if prepare_orbitflow is not None:
+            placement = prepare_orbitflow(self.requests.values(), self.current_step)
+            self._orbitflow_paused_req_ids.update(placement.paused_request_ids)
+            take_migrations = getattr(
+                self.connector, "take_ready_orbitflow_migrations", None
+            )
+            if take_migrations is not None:
+                migrations = take_migrations()
+                if migrations:
+                    self.kv_cache_manager.migrate_orbitflow_requests(
+                        {
+                            req_id: frozenset(target)
+                            for req_id, (_, target) in migrations.items()
+                        }
+                    )
+                migrated_block_ids = {
+                    req_id: self.kv_cache_manager.get_block_ids(req_id)
+                    for req_id in migrations
+                }
+                # Promoted layers are restored in full by OrbitFlow's H2D
+                # force-load. Never let the generic fresh-block zeroer race
+                # that restore on another CUDA stream.
+                if self.needs_kv_cache_zeroing:
+                    for req_id, (current, target) in migrations.items():
+                        for layer in set(target) - set(current):
+                            self._skip_zero_block_ids.update(
+                                migrated_block_ids[req_id][layer]
+                            )
+                update_block_ids = getattr(
+                    self.connector,
+                    "update_orbitflow_migrated_block_ids",
+                    None,
+                )
+                if update_block_ids is not None and migrations:
+                    update_block_ids(migrated_block_ids)
+                for req_id in migrations:
+                    self._orbitflow_migrated_req_ids.add(req_id)
+                    # Do not execute against a block table rewritten in the
+                    # middle of this scheduling call. Resume on the next step,
+                    # when the V2 runner receives the complete migrated table
+                    # and the worker can force-load promoted layers first.
+                    self._orbitflow_paused_req_ids.add(req_id)
+            for request_placement in placement.requests:
+                blocks = self.kv_cache_manager.get_blocks(request_placement.request_id)
+                if not any(blocks.blocks):
+                    self.kv_cache_manager.coordinator.set_request_resident_layers(
+                        request_placement.request_id,
+                        frozenset(request_placement.gpu_layers),
+                    )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -441,6 +503,9 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if request.request_id in self._orbitflow_paused_req_ids:
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -649,6 +714,10 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if request_id in self._orbitflow_paused_req_ids:
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(
@@ -1076,11 +1145,7 @@ class Scheduler(SchedulerInterface):
             self.prev_step_scheduled_req_ids.clear()
             self.prev_step_scheduled_req_ids.update(num_scheduled_tokens.keys())
 
-        new_block_ids_to_zero = (
-            (self.kv_cache_manager.take_new_block_ids() or None)
-            if self.needs_kv_cache_zeroing
-            else None
-        )
+        new_block_ids_to_zero = self._get_new_block_ids_to_zero()
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1113,6 +1178,14 @@ class Scheduler(SchedulerInterface):
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
+            sync_orbitflow = getattr(self.connector, "sync_orbitflow_block_ids", None)
+            if sync_orbitflow is not None:
+                sync_orbitflow(
+                    {
+                        req_id: self.kv_cache_manager.get_block_ids(req_id)
+                        for req_id in scheduler_output.num_scheduled_tokens
+                    }
+                )
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
@@ -1131,6 +1204,19 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
+
+    def _get_new_block_ids_to_zero(self) -> list[int] | None:
+        new_block_ids = self.kv_cache_manager.take_new_block_ids()
+        if not self.needs_kv_cache_zeroing:
+            return None
+        if self._skip_zero_block_ids:
+            new_block_ids = [
+                block_id
+                for block_id in new_block_ids
+                if block_id not in self._skip_zero_block_ids
+            ]
+            self._skip_zero_block_ids.clear()
+        return new_block_ids or None
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -1294,9 +1380,14 @@ class Scheduler(SchedulerInterface):
             if not self.use_v2_model_runner:  # noqa: SIM102
                 if req_id not in self.prev_step_scheduled_req_ids:
                     all_token_ids[req_id] = req.all_token_ids.copy()
-            new_block_ids.append(
-                req_to_new_blocks[req_id].get_block_ids(allow_none=True)
-            )
+            if req_id in self._orbitflow_migrated_req_ids:
+                new_block_ids.append(self.kv_cache_manager.get_block_ids(req_id))
+                resumed_req_ids.add(req_id)
+                self._orbitflow_migrated_req_ids.remove(req_id)
+            else:
+                new_block_ids.append(
+                    req_to_new_blocks[req_id].get_block_ids(allow_none=True)
+                )
             num_computed_tokens.append(req.num_computed_tokens)
             num_output_tokens.append(
                 req.num_output_tokens + req.num_output_placeholders
