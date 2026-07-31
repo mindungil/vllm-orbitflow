@@ -10,14 +10,16 @@ from typing import Set, Tuple, Union
 
 from vllm.config import CacheConfig, LoRAConfig, SchedulerConfig
 from vllm.core.interfaces import AllocStatus, BlockSpaceManager
-from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.prompt_adapter.request import PromptAdapterRequest
 from vllm.sequence import (Sequence, SequenceData, SequenceGroup,
                            SequenceGroupMetadata, SequenceGroupMetadataDelta,
                            SequenceStatus)
 from vllm.utils import Device, PyObjectCache
-
+from gurobipy import GRB
+from vllm.worker.distn.solver import Request
+from vllm.worker.distn.solver import SolverV2, SolverV1_Uniform, SolverV1
+from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 # Test-only. If configured, decode is preempted with
@@ -26,7 +28,11 @@ ENABLE_ARTIFICIAL_PREEMPT = bool(
     os.getenv("VLLM_TEST_ENABLE_ARTIFICIAL_PREEMPT", False))  # noqa
 ARTIFICIAL_PREEMPTION_PROB = 0.5
 ARTIFICIAL_PREEMPTION_MAX_CNT = 500
-
+PROFILED_A = 1.0017431830666432e-06
+PROFILED_B = 0.049519613282613506
+# DEBUG (xinyue) 
+file_no = 0  
+import torch 
 
 class PreemptionMode(enum.Enum):
     """Preemption modes.
@@ -39,6 +45,7 @@ class PreemptionMode(enum.Enum):
     """
     SWAP = enum.auto()
     RECOMPUTE = enum.auto()
+    PAUSE = enum.auto()
 
 
 @dataclass
@@ -144,12 +151,15 @@ class SchedulerOutputs:
     blocks_to_copy: List[Tuple[int, int]]
     # Sequence groups that are going to be ignored.
     ignored_seq_groups: List[SequenceGroup]
+    # Paused sequence groups whose gpu blocks are immediately dropped.
+    paused_cpu_seq_groups: List[SequenceGroup]
     # The number of slots for lookahead decoding.
     num_lookahead_slots: int
     # The number of requests in the running queue
     running_queue_size: int
     preempted: int
-
+    solver_time: float
+    solver_estimated_time: float
     def __post_init__(self):
         # Swap in and swap out should never happen at the same time.
         assert not (self.blocks_to_swap_in and self.blocks_to_swap_out)
@@ -212,10 +222,13 @@ class SchedulerRunningOutputs:
     preempted: List[SequenceGroup]
     # Sequences that are swapped out.
     swapped_out: List[SequenceGroup]
+    paused: List[SequenceGroup]
+    
     # The blocks to swap out.
     blocks_to_swap_out: List[Tuple[int, int]]
     # The blocks to copy.
     blocks_to_copy: List[Tuple[int, int]]
+    
     # The number of slots for lookahead decoding.
     num_lookahead_slots: int
 
@@ -223,6 +236,9 @@ class SchedulerRunningOutputs:
     decode_seq_groups_list: List[SequenceGroup]
     prefill_seq_groups_list: List[SequenceGroup]
 
+    # logging solver time 
+    solver_time: float = 0.0
+    solver_estimated_time: float = 0.0
     @classmethod
     def create_empty(cls) -> "SchedulerRunningOutputs":
         return SchedulerRunningOutputs(
@@ -230,6 +246,7 @@ class SchedulerRunningOutputs:
             prefill_seq_groups=[],
             preempted=[],
             swapped_out=[],
+            paused=[],
             blocks_to_swap_out=[],
             blocks_to_copy=[],
             num_lookahead_slots=0,
@@ -298,7 +315,9 @@ def seq_group_metadata_builder():
                                  is_prompt=False,
                                  seq_data={},
                                  sampling_params=None,
-                                 block_tables={})
+                                 block_tables={},
+                                 cpu_offset=0,
+                                 cpu_block_tables={})
 
 
 def scheduler_running_outputs_builder():
@@ -306,6 +325,7 @@ def scheduler_running_outputs_builder():
                                    prefill_seq_groups=[],
                                    preempted=[],
                                    swapped_out=[],
+                                   paused=[],
                                    blocks_to_swap_out=[],
                                    blocks_to_copy=[],
                                    num_lookahead_slots=0,
@@ -335,11 +355,32 @@ class Scheduler:
         # simple and NOT fair. It can lead to starvation of some
         # LoRAs. This should be improved in the future.
         self.lora_config = lora_config
+        self.pipeline_parallel_size = pipeline_parallel_size
 
+        self.slo_from_delaysim = {}
+        
+        self.gpu_blocks_per_layer = {}
+        self.gpu_layers_per_seq = {}
+
+        self.paused_solver_ids: set[str] = set()   # 💡 solver-fallback 으로 pause 된 id 기억
+        self.prev_sig: frozenset[str] = frozenset()# 💡 이전 iteration 의 request id 집합
+        self.decode_window_left: int = 0           # 💡 solver 가 정한 window(dec. steps)
+        
+        self.is_distnsingle_fallback: bool = False
+
+        if self.cache_config.uniform_solver:
+            logger.critical(f"Using uniform solver for scheduling. ")
+            self.solver = SolverV1_Uniform()
+        else:
+            logger.critical(f"Using non-uniform  solver for scheduling. ")
+            self.solver = SolverV1()
+        
         version = "selfattn"
         if (self.scheduler_config.runner_type == "pooling"
                 or self.cache_config.is_attention_free):
             version = "placeholder"
+        elif cache_config.flattened_cache:
+            version = "selfattn_flatten"
 
         BlockSpaceManagerImpl = BlockSpaceManager.get_block_space_manager_class(
             version)
@@ -351,14 +392,14 @@ class Scheduler:
         num_cpu_blocks = cache_config.num_cpu_blocks
         if num_cpu_blocks:
             num_cpu_blocks //= pipeline_parallel_size
-
         # Create the block space manager.
         self.block_manager = BlockSpaceManagerImpl(
             block_size=self.cache_config.block_size,
             num_gpu_blocks=num_gpu_blocks,
             num_cpu_blocks=num_cpu_blocks,
             sliding_window=self.cache_config.sliding_window,
-            enable_caching=self.cache_config.enable_prefix_caching)
+            enable_caching=self.cache_config.enable_prefix_caching,
+            cache_config=self.cache_config)
 
         # Sequence groups in the WAITING state.
         # Contain new prefill or preempted requests.
@@ -369,6 +410,15 @@ class Scheduler:
         # Sequence groups in the SWAPPED state.
         # Contain decode requests that are swapped out.
         self.swapped: Deque[SequenceGroup] = deque()
+        # Contain decode requests that are paused.
+        self.paused: Deque[SequenceGroup] = deque()
+        self.paused_copy: Deque[SequenceGroup] = deque()
+        # Contain decode requests that are paused due to preemptions. 
+        self.paused_cpu: Deque[SequenceGroup] = deque()
+        # deposit_map: request_id -> available output tokens
+        self.deposit_map: Dict[str, int] = {}
+        self.resume_distances: List[int] = []
+        
         # Sequence groups finished requests ids since last step iteration.
         # It lets the model know that any state associated with these requests
         # can and must be released after the current step.
@@ -431,6 +481,25 @@ class Scheduler:
     def num_decoding_tokens_per_seq(self) -> int:
         """The number of new tokens."""
         return 1
+    
+    # Reconfiguration of the KV cache depending on prefetching policies 
+    def change_cache_config(self, cache_config: CacheConfig) -> None:
+        # cache_config = None 
+        # Check if the cache config has changed
+        cur_num_gpu_blocks = self.block_manager.num_total_gpu_blocks 
+        if cur_num_gpu_blocks == self.cache_config.num_gpu_blocks:
+            return
+        #JS: only implemented gpu cache update
+
+        num_gpu_blocks = self.cache_config.num_gpu_blocks
+        if num_gpu_blocks:
+            num_gpu_blocks //= self.pipeline_parallel_size
+
+        num_cpu_blocks = self.cache_config.num_cpu_blocks
+        if num_cpu_blocks:
+            num_cpu_blocks //= self.pipeline_parallel_size
+
+        self.block_manager.update_by_cache_config(cache_config)
 
     def add_seq_group(self, seq_group: SequenceGroup) -> None:
         # Add sequence groups to the waiting queue.
@@ -512,13 +581,53 @@ class Scheduler:
         finished_requests_ids = self._finished_requests_ids
         self._finished_requests_ids = list()
         return finished_requests_ids
+    
+    def _make_solver_requests(
+        self,
+        decode_seq_groups: list[ScheduledSequenceGroup],
+        calibrate: bool = False,
+    ) -> list[Request]:
+        """
+        Solver 입력용 Request 리스트 생성.
+        decode_seq_groups: _schedule_running 에서 선택된 디코드 후보들
+        """
+        reqs: list[Request] = []
+                    
+        for sg in decode_seq_groups:
+            seq      = sg.seq_group.get_seqs()[0]
+            seq_id   = seq.seq_id
+            req_id   = sg.seq_group.request_id
+
+            # ① context_blocks (+1 블록 버퍼는 기존 로직 유지)
+            ctx_blocks = seq.n_blocks + 1
+
+            # ② layer_time  (토큰 수로부터 선형추정: 기존 상수 그대로)
+            num_toks   = len(seq.data._cached_all_token_ids)
+            layer_time = (1.001743183e-06 * num_toks + 0.0495196) / 32
+            # ③ deposit / SLO
+            deposit = self.deposit_map.get(str(seq_id), 0)
+            slo     = 1 / self.slo_from_delaysim[req_id]
+
+            # ④ 현 시점 GPU 에 남아 있는 레이어 수
+            gpu_layers_cur = self.gpu_layers_per_seq.get(seq_id, 0)
+
+            reqs.append(Request(
+                id                   = seq_id,
+                context_len_in_blocks= ctx_blocks,
+                layer_time           = layer_time,
+                deposit_count        = deposit,
+                slo                  = slo,
+                gpu_layers_on_gpu   = gpu_layers_cur,
+            ))
+
+        return reqs
 
     def _schedule_running(
         self,
         budget: SchedulingBudget,
         curr_loras: Optional[Set[int]],
         enable_chunking: bool = False,
-    ) -> SchedulerRunningOutputs:
+    ) -> Tuple[SchedulerRunningOutputs, bool]:
         """Schedule sequence groups that are running.
 
         Running queue should include decode and chunked prefill requests.
@@ -544,7 +653,8 @@ class Scheduler:
         ret.prefill_seq_groups.clear()
         ret.preempted.clear()
         ret.swapped_out.clear()
-
+        ret.paused.clear()
+        
         ret.num_lookahead_slots = self._get_num_lookahead_slots(
             is_prefill=False, enable_chunking=enable_chunking)
 
@@ -554,12 +664,14 @@ class Scheduler:
         # Blocks that need to be swapped or copied before model execution.
         blocks_to_swap_out: List[Tuple[int, int]] = ret.blocks_to_swap_out
         blocks_to_copy: List[Tuple[int, int]] = ret.blocks_to_copy
-
         decode_seq_groups: List[ScheduledSequenceGroup] = ret.decode_seq_groups
         prefill_seq_groups: List[
             ScheduledSequenceGroup] = ret.prefill_seq_groups
         preempted: List[SequenceGroup] = ret.preempted
         swapped_out: List[SequenceGroup] = ret.swapped_out
+        paused_cpu: List[SequenceGroup] = ret.paused 
+
+        is_paused_to_resume = False
 
         running_queue = self.running
         assert len(self._async_stopped) == 0
@@ -572,7 +684,7 @@ class Scheduler:
             #   2. If a sequence is running with non-chunked prefill, then
             #      there it's a decoding sequence, and the cached tokens info is
             #      irrelevant.
-            num_uncached_new_tokens, _ = (
+            num_uncached_new_tokens, num_cached_tokens = ( # Xinyue for debugging
                 self._get_num_new_uncached_and_cached_tokens(
                     seq_group, SequenceStatus.RUNNING, enable_chunking,
                     budget))
@@ -595,9 +707,12 @@ class Scheduler:
 
             # NOTE(woosuk): Preemption happens only when there is no available
             # slot to keep all the sequence groups in the RUNNING state.
-            while not self._can_append_slots(seq_group, enable_chunking):
+            # TODO(xinyue): for flattened kv, we treated preemption as a special form of pausing 
+            # where the gpu blocks are dropped immediately 
+            while not self._can_append_slots(seq_group, enable_chunking): 
                 budget.subtract_num_batched_tokens(seq_group.request_id,
                                                    num_running_tokens)
+                
                 num_running_seqs = seq_group.get_max_num_running_seqs()
                 budget.subtract_num_seqs(seq_group.request_id,
                                          num_running_seqs)
@@ -639,8 +754,13 @@ class Scheduler:
                                                    blocks_to_swap_out)
                     if preempted_mode == PreemptionMode.RECOMPUTE:
                         preempted.append(victim_seq_group)
+                    elif preempted_mode == PreemptionMode.PAUSE:                        
+                        paused_cpu.append(victim_seq_group)
+                        self.paused_cpu.append(victim_seq_group)
+                        preempted.append(victim_seq_group)
                     else:
                         swapped_out.append(victim_seq_group)
+                        preempted.append(victim_seq_group)
 
                 if not cont_loop:
                     break
@@ -670,12 +790,186 @@ class Scheduler:
                     num_running_seqs = seq_group.get_max_num_running_seqs()
                     budget.add_num_seqs(seq_group.request_id, num_running_seqs)
                 if curr_loras is not None and seq_group.lora_int_id > 0:
-                    curr_loras.add(seq_group.lora_int_id)
+                    curr_loras.add(seq_group.lora_int_id)        
 
+        ret.solver_time = 0.0
+        ret.solver_estimated_time = 0.0
+        total_solver_time: float = 0.0
+        # ────────────── [ENTRY] ──────────────
+        logger.critical(
+            f"[RUNNING] {len(self.running)}  "
+            f"[WAITING] {len(self.waiting)}  "
+            f"[PAUSED]  {len(self.paused)}  "
+            f"[SWAPPED] {len(self.paused_cpu)}  "
+            f"[DECODE_CAND] {len(ret.decode_seq_groups)}  "
+            f"window_left={self.decode_window_left}"
+        )
+        if self.cache_config.prefetch_mode == "solver":
+            if self.cache_config.pause_and_resume:
+                previous_paused_ids = {seq_group.get_seqs()[0].seq_id for seq_group in self.paused}
+                # TODO(HONG): Although unlikely, if paused requests are all restored at once, there may be insufficient memory.
+                # TODO(HONG): Should use ret.decode_seq_groups instead of self.running.
+                # NOTE(xinyue) this puts back the paused right away, wait until some of the running batch finishes
+                if (len(ret.decode_seq_groups)) <= 0 and not self.waiting and self.paused:
+                    logger.debug(f"No running or waiting seqs; restoring {len(self.paused)} paused requests")
+                    for pg in list(self.paused):
+                        scheduled = self._scheduled_seq_group_cache[self.cache_id].get_object()
+                        scheduled.seq_group = pg
+                        scheduled.token_chunk_size = 1
+                        ret.decode_seq_groups.append(scheduled)
+                        ret.decode_seq_groups_list.append(pg)
+                    self.paused.clear()
+                    self.decode_window_left = 0
+            else: 
+                previous_paused_ids = set()
+                    
+            if self.decode_window_left > 0:
+                logger.info(f"Within decode window (remaining={self.decode_window_left}), skipping solver")
+                self.decode_window_left -= 1
+
+            # NOTE(HONG): If the decode window is not zero, we do not need to run the solver.
+            cur_sig = (frozenset(sg.seq_group.request_id for sg in ret.decode_seq_groups) | (frozenset(pg.request_id for pg in self.paused) if self.cache_config.pause_and_resume else frozenset()))
+            logger.info(f"signature_changed={cur_sig != self.prev_sig}  "
+                         f"cur_sig={list(cur_sig)}  prev_sig={list(self.prev_sig)}")
+            signature_changed = (cur_sig != self.prev_sig)
+            if signature_changed:
+                self.decode_window_left = 0
+            
+            # TODO(xinyue) lots of things not checked here!! 
+            # 1. anything preempted, should not happen... Get a signal from cache_engine! 
+            # 2. cur_sig != prev_sig, wait, can we use it for everything? 
+            cond2 = signature_changed
+            logger.info(f"ret.decode_seq_groups={len(ret.decode_seq_groups)}, self.decode_window_left={self.decode_window_left}, ret.prefill_seq_groups={ret.prefill_seq_groups}, self.cache_config.need_solver={self.cache_config.need_solver}")
+
+            if signature_changed and self.paused: # new request -> put paused request back to get new solution                 
+                logger.info(f"RESTORE-PAUSED: bringing back {len(self.paused)} paused requests into decode candidates")
+                for pg in list(self.paused):
+                    scheduled = self._scheduled_seq_group_cache[self.cache_id].get_object()
+                    scheduled.seq_group = pg
+                    scheduled.token_chunk_size = 1
+                    ret.decode_seq_groups.append(scheduled)
+                    ret.decode_seq_groups_list.append(pg)
+                self.paused.clear()
+            
+            need_solver = (                
+                (ret.decode_seq_groups and
+                self.decode_window_left == 0)
+                or ret.prefill_seq_groups
+                or self.cache_config.need_solver
+            )
+            
+            if need_solver:
+                logger.info(f"need_solver={need_solver}  ret.decode_seq_groups={(ret.decode_seq_groups)}, self.decode_window_left={self.decode_window_left} , self.cache_config.need_solver:{self.cache_config.need_solver}")                
+
+                solver_start = time.perf_counter()
+                while True:                    
+                    decode_candidates = ret.decode_seq_groups
+
+                    if not decode_candidates:
+                        logger.info(f"No decode candidates for solver")
+                        break
+                    request_list = self._make_solver_requests(decode_candidates)
+                                        
+                    bandwidth = 25.19 * 1024**3  # B/s
+                    head_size = 128
+                    num_kv_heads = 8
+                    per_token_bytes = 2 * 2 * head_size * num_kv_heads
+                    block_bytes = per_token_bytes * self.block_manager.block_size
+                    block_bandwidth =  bandwidth / block_bytes # DEBUG (xinyue) bandwidth was e-06 
+                    
+                    # put some head room! 
+                    if ret.prefill_seq_groups: # prefill
+                        gpu_cap = self.block_manager.num_free_gpu_blocks 
+                        head_room = max(int(self.block_manager.num_free_gpu_blocks)*0.001, 100)
+                    else: 
+                        gpu_cap = self.block_manager.num_total_gpu_blocks
+                        head_room = max(int(self.block_manager.num_total_gpu_blocks)*0.001, 100, len(decode_candidates)*self.block_manager.num_attention_layers)
+                    sol = self.solver.solve(                 
+                        request_list,
+                        block_bandwidth=block_bandwidth,
+                        gpu_block_capacity=gpu_cap - head_room,                        
+                    )                    
+
+                    # ---------- ② infeasible → victim pause ------------------------
+                    if sol is None:                           # ② infeasible ⇒ fallback
+                        logger.critical(f"################# Solver infeasible ❌")                                                
+                        # TODO(HONG): add tie-breaking strategy
+                        if self.cache_config.pause_and_resume:                            
+                            
+                            # NOTE(HONG): if there is a single request left and no solution -> use distnsingle methods to prevent from pausing it. 
+                            single_running = (len(decode_candidates) == 1)
+                            if single_running:                        
+                                self.is_distnsingle_fallback = True
+                                self.resume_distances = {r.id: -1 for r in request_list}   # -1 ⇒ distn_single
+                                self.decode_window_left = 128                             # FIXME this is a default parameter, pretty ad-hoc (HONG)
+                                ret.solver_estimated_time = 100
+                                logger.critical("[Solver-fallback] single-req → prevent pause → distn_single mode")
+                                break
+
+                            if self.cache_config.pause_strategy == "longest": 
+                                victim_sg = max(decode_candidates, key=lambda sg: len(sg.seq_group.get_seqs()[0].data._cached_all_token_ids))
+                            elif self.cache_config.pause_strategy == "shortest":
+                                victim_sg = min(decode_candidates, key=lambda sg: len(sg.seq_group.get_seqs()[0].data._cached_all_token_ids))
+                            elif self.cache_config.pause_strategy == "random":                                
+                                victim_sg = random.choice(decode_candidates)  # Randomly select a victim
+                            elif self.cache_config.pause_strategy == "slo_loose":
+                                victim_sg = min(decode_candidates, key=lambda sg: (1 / self.slo_from_delaysim[sg.seq_group.request_id], len(sg.seq_group.get_seqs()[0].data._cached_all_token_ids)))
+                            elif self.cache_config.pause_strategy == "slo_strict":
+                                victim_sg = max(decode_candidates, key=lambda sg: (1 / self.slo_from_delaysim[sg.seq_group.request_id], len(sg.seq_group.get_seqs()[0].data._cached_all_token_ids)))
+                            else:
+                                raise ValueError(f"Unknown pause strategy: {self.cache_config.pause_strategy}")
+                            
+                            vid = victim_sg.seq_group.request_id
+                            msg = ""
+                            for request in request_list:
+                                msg += (f"{request.id}: ({request.deposit_count}) \n")
+                            
+                            logger.critical(f"[Solver-fallback] pause '{vid}' (longest length)")
+                            logger.critical(msg)
+                            decode_ids = {sg.seq_group.get_seqs()[0].seq_id for sg in ret.decode_seq_groups}
+                            self.paused.append(victim_sg.seq_group)
+                            self.paused_solver_ids.add(vid)
+
+                            # decode 후보 리스트 갱신
+                            new_decodes = [sg for sg in ret.decode_seq_groups
+                                        if sg.seq_group.request_id != vid]
+                            ret.decode_seq_groups = new_decodes
+                            ret.decode_seq_groups_list = [sg.seq_group for sg in new_decodes]
+                            ret.solver_estimated_time = 100
+                            logger.info(f"decode_candidates after pause={decode_candidates}")                          
+                            continue
+                        else: # no pause and resume, just set the distance to all -1, so distn_single will take over in cache engine
+                            self.resume_distances = {s.id: -1 for s in request_list}
+                            self.decode_window_left = 128 # FIXME this is a default parameter, pretty ad-hoc (xinyue)
+                            ret.solver_estimated_time = 100
+                            logger.critical("[Solver-fallback] no pause and resume, use distn single")
+                            break
+                    else:
+                        # ---------- ② feasible -----------------------------------------
+                        logger.critical(f"################# Solver feasible")
+                        self.decode_window_left = sol[0].window
+                        self.resume_distances = {s.id: s.n for s in sol}        
+                        logger.critical(
+                            f"Solver feasible ✔  window={self.decode_window_left}  "
+                            f"resume_distances={self.resume_distances}"
+                        )
+                        logger.critical(sol)                
+
+                        resumed_ids = {sg.seq_group.get_seqs()[0].seq_id for sg in ret.decode_seq_groups}                
+                        logger.info(f"previous_paused_ids: {previous_paused_ids}, resumed_ids: {resumed_ids}")
+                        if self.cache_config.pause_and_resume:
+                            if previous_paused_ids & resumed_ids:
+                                is_paused_to_resume = True
+                        ret.solver_estimated_time = sol.batch_time
+
+                        break
+                self.prev_sig = cur_sig                
+                ret.solver_time = time.perf_counter() - solver_start
+            else:                
+                logger.debug(f"need_solver={need_solver}  ret.decode_seq_groups={(ret.decode_seq_groups)}, self.decode_window_left={self.decode_window_left} , self.cache_config.need_solver:{self.cache_config.need_solver}" )
         self._scheduler_running_outputs_cache[self.next_cache_id].reset()
-        self._scheduled_seq_group_cache[self.next_cache_id].reset()
-
-        return ret
+        self._scheduled_seq_group_cache[self.next_cache_id].reset()        
+        return ret, is_paused_to_resume
 
     def _schedule_swapped(
         self,
@@ -784,6 +1078,143 @@ class Scheduler:
             budget.add_num_seqs(seq_group.request_id, num_new_seqs)
 
         swapped_queue.extendleft(leftover_swapped)
+
+        return SchedulerSwappedInOutputs(
+            decode_seq_groups=decode_seq_groups,
+            prefill_seq_groups=prefill_seq_groups,
+            blocks_to_swap_in=blocks_to_swap_in,
+            blocks_to_copy=blocks_to_copy,
+            num_lookahead_slots=self._get_num_lookahead_slots(
+                is_prefill=False, enable_chunking=enable_chunking),
+            infeasible_seq_groups=infeasible_seq_groups,
+        )
+
+    def _schedule_paused(
+        self,
+        budget: SchedulingBudget,
+        curr_loras: Optional[Set[int]],
+        enable_chunking: bool = False,
+        preempted: list = [],
+    ) -> SchedulerSwappedInOutputs: # reuse this for now
+        """Schedule sequence groups that are paused due to preemption. Sequence groups 
+        that are proactively paused are not scheduld here, but resumed in _schedule_running. 
+
+        paused requests are treated like swaped out requests for budget computation. 
+        It schedules swapped requests as long as it fits `budget` and
+        curr_loras <= max_lora from the scheduling config. The input arguments
+        `budget` and `curr_loras` are updated based on scheduled seq_groups.
+
+        Args:
+            budget: The scheduling budget. The argument is in-place updated
+                when any requests are swapped in.
+            curr_loras: Currently batched lora request ids. The argument is
+                in-place updated when any requests are swapped in.
+            enable_chunking: If True, seq group can be chunked and only a
+                chunked number of tokens are scheduled  if
+                `budget.num_batched_tokens` has not enough capacity to schedule
+                all tokens.
+
+        Returns:
+            SchedulerSwappedInOutputs.
+        """
+        # Blocks that need to be swapped or copied before model execution.
+        blocks_to_swap_in: List[Tuple[int, int]] = []
+        blocks_to_copy: List[Tuple[int, int]] = []
+        decode_seq_groups: List[ScheduledSequenceGroup] = []
+        prefill_seq_groups: List[ScheduledSequenceGroup] = []
+        infeasible_seq_groups: List[SequenceGroup] = []
+
+        paused_queue = self.paused_cpu # HERE! 
+        leftover_swapped: Deque[SequenceGroup] = deque()
+        total_touched_blocks = 0
+        while paused_queue:
+            seq_group = paused_queue[0]
+            if len(preempted) > 0:
+                if seq_group in preempted: 
+                    break # same as later
+            # If the sequence group cannot be swapped in, stop.
+            is_prefill = seq_group.is_prefill()
+            if self.cache_config.prefetch_mode in ["solver", "none"]:
+                prefetch_distance = -1 # solver will never enter preemption by design, none correspond to dist of -1 
+            elif self.cache_config.prefetch_mode in ['static']: 
+                prefetch_distance = self.cache_config.prefetch_distance # use the same distance as the rest of the scheduler
+            elif self.cache_config.prefetch_mode in ['selectn', "flexgen", "flexgen_orig", "distn_single"]:
+                prefetch_distance = 1 # as long as there is blocks enough for 1 layer, we will eventually swap it in #FIXME 
+            else: 
+                prefetch_distance = -1 # default
+            touched_blocks, alloc_status = self.block_manager.can_resume(
+                seq_group,
+                num_lookahead_slots=self._get_num_lookahead_slots(is_prefill, enable_chunking),
+                prefetch_distance=prefetch_distance,
+                num_blocks_touched=total_touched_blocks)
+            if alloc_status == AllocStatus.LATER:
+                break
+            elif alloc_status == AllocStatus.NEVER:
+                logger.warning(
+                    "Failing the request %s because there's not enough kv "
+                    "cache blocks to run the entire sequence.",
+                    seq_group.request_id)
+                for seq in seq_group.get_seqs():
+                    seq.status = SequenceStatus.FINISHED_LENGTH_CAPPED # why was this (borrowed from _schedule_swapped) FINISHED_IGNORED ?
+                infeasible_seq_groups.append(seq_group)
+                paused_queue.popleft()
+                continue
+            else: 
+                total_touched_blocks += touched_blocks
+            lora_int_id = 0
+            if self.lora_enabled:
+                lora_int_id = seq_group.lora_int_id
+                assert curr_loras is not None
+                assert self.lora_config is not None
+                if (lora_int_id > 0 and (lora_int_id not in curr_loras)
+                        and len(curr_loras) >= self.lora_config.max_loras):
+                    # We don't have a space for another LoRA, so
+                    # we ignore this request for now.
+                    leftover_swapped.appendleft(seq_group)
+                    paused_queue.popleft()
+                    continue
+
+            # The total number of sequences in the RUNNING state should not
+            # exceed the maximum number of sequences.
+            num_new_seqs = seq_group.get_max_num_running_seqs()
+            num_new_tokens_uncached, num_new_tokens_cached = (
+                self._get_num_new_uncached_and_cached_tokens(
+                    seq_group, SequenceStatus.SWAPPED, enable_chunking,
+                    budget))
+
+            if num_new_tokens_uncached == 0 or not budget.can_schedule(
+                    num_new_tokens=num_new_tokens_uncached,
+                    num_new_seqs=num_new_seqs,
+            ):
+                break
+
+            if lora_int_id > 0 and curr_loras is not None:
+                curr_loras.add(lora_int_id)
+            paused_queue.popleft()
+            logger.critical(f"resume, gpu_cpu_map: {self.cache_config.gpu_cpu_cache_map}")
+            self._reuse(seq_group)
+            self._append_slots(seq_group, [], enable_chunking)
+            
+            logger.info(f"RESUME: {seq_group}")
+            is_prefill = seq_group.is_prefill()
+            if is_prefill:
+                prefill_seq_groups.append(
+                    ScheduledSequenceGroup(
+                        seq_group,
+                        token_chunk_size=num_new_tokens_uncached +
+                        num_new_tokens_cached,
+                    ))
+            else:
+                decode_seq_groups.append(
+                    ScheduledSequenceGroup(seq_group, token_chunk_size=1))
+            budget.add_num_batched_tokens(
+                seq_group.request_id,
+                num_batched_tokens=num_new_tokens_uncached,
+                num_cached_tokens=num_new_tokens_cached,
+            )
+            budget.add_num_seqs(seq_group.request_id, num_new_seqs)
+
+        paused_queue.extendleft(leftover_swapped)
 
         return SchedulerSwappedInOutputs(
             decode_seq_groups=decode_seq_groups,
@@ -926,9 +1357,12 @@ class Scheduler:
             seq_group = waiting_queue[0]
 
             waiting_seqs = seq_group.get_seqs(status=SequenceStatus.WAITING)
+            if len(waiting_seqs) == 0: # FIXME temporary
+                waiting_queue.popleft()
+                continue
             assert len(waiting_seqs) == 1, (
                 "Waiting sequence group should have only one prompt "
-                "sequence.")
+                f"sequence. {waiting_seqs}")
             num_new_tokens_uncached, num_new_tokens_cached = (
                 self._get_num_new_uncached_and_cached_tokens(
                     seq_group, SequenceStatus.WAITING, enable_chunking,
@@ -941,7 +1375,7 @@ class Scheduler:
 
             prompt_limit = self._get_prompt_limit(seq_group)
             if num_new_tokens > prompt_limit:
-                logger.warning(
+                logger.critical(
                     "Input prompt (%d tokens) is too long"
                     " and exceeds limit of %d", num_new_tokens, prompt_limit)
                 for seq in waiting_seqs:
@@ -956,12 +1390,16 @@ class Scheduler:
                     True, enable_chunking)
 
             # If the sequence group cannot be allocated, stop.
+            if self.cache_config.prefetch_mode in ["solver", "flexgen", "flexgen_orig", "distn_single"]:
+                num_gpu_layers = 16
+            else: 
+                num_gpu_layers = self.block_manager.num_attention_layers
             can_allocate = self.block_manager.can_allocate(
-                seq_group, num_lookahead_slots=num_lookahead_slots)
+                seq_group, num_lookahead_slots=num_lookahead_slots,num_gpu_layers=num_gpu_layers)
             if can_allocate == AllocStatus.LATER:
                 break
             elif can_allocate == AllocStatus.NEVER:
-                logger.warning(
+                logger.critical(
                     "Input prompt (%d tokens) + lookahead slots (%d) is "
                     "too long and exceeds the capacity of block_manager",
                     num_new_tokens, num_lookahead_slots)
@@ -1003,7 +1441,7 @@ class Scheduler:
             if curr_loras is not None and lora_int_id > 0:
                 curr_loras.add(lora_int_id)
             waiting_queue.popleft()
-            self._allocate_and_set_running(seq_group)
+            self._allocate_and_set_running(seq_group) # block allocation here
 
             if enable_chunking and self.scheduler_config.is_multi_step:
                 blocks_to_copy: List[Tuple[int, int]] = []
@@ -1058,9 +1496,20 @@ class Scheduler:
         )
         # Make sure we include num running seqs before scheduling prefill,
         # so that we don't schedule beyond max_num_seqs for prefill.
-        for seq_group in self.running:
-            budget.add_num_seqs(seq_group.request_id,
-                                seq_group.get_max_num_running_seqs())
+
+        if self.cache_config.pause_and_resume:
+            active = list(self.running) + list(self.paused)
+            for seq_group in active:
+                budget.add_num_seqs(seq_group.request_id,
+                                    seq_group.get_max_num_running_seqs())
+        else:
+            for seq_group in self.running:
+                budget.add_num_seqs(seq_group.request_id,
+                                    seq_group.get_max_num_running_seqs())
+
+        # for seq_group in self.running:
+        #     budget.add_num_seqs(seq_group.request_id,
+        #                         seq_group.get_max_num_running_seqs())
         curr_loras = set(
             seq_group.lora_int_id for seq_group in self.running
             if seq_group.lora_int_id > 0) if self.lora_enabled else None
@@ -1069,12 +1518,38 @@ class Scheduler:
         running_scheduled = SchedulerRunningOutputs.create_empty()
         swapped_in = SchedulerSwappedInOutputs.create_empty()
 
+        if self.is_distnsingle_fallback:
+            if len(self.running) == 0:
+                self.is_distnsingle_fallback = False
+
         # If any requests are swapped, prioritized swapped requests.
-        if not self.swapped:
-            prefills = self._schedule_prefills(budget,
+        logger.info(f"===================================================scheduler state===================================================")        
+        msg = f"waiting: {[seq.get_seqs()[0].seq_id for seq in self.waiting]}, "
+        msg += f"running: {[seq.get_seqs()[0].seq_id for seq in self.running]}, "
+        msg += f"swapped: {[seq.get_seqs()[0].seq_id for seq in self.swapped]}, "
+        msg += f"paused_cpu: {[seq.get_seqs()[0].seq_id for seq in self.paused_cpu]}, "
+        msg += f"paused: {[seq.get_seqs()[0].seq_id for seq in self.paused]}"
+        logger.debug(msg)
+        if self.cache_config.static_batching:            
+            num_current_requests = len(self.running) + len(self.swapped) + len(self.paused_cpu) + len(self.paused)
+            logger.info(f"live requests in batch: {num_current_requests}")
+            if not self.swapped and not self.paused_cpu and num_current_requests == 0:
+                logger.info(f"No requests in the running queue, scheduling new requests")
+                prefills = self._schedule_prefills(budget,
+                                                curr_loras,
+                                                enable_chunking=False)
+        else:
+            if not self.swapped and not self.paused_cpu and not self.is_distnsingle_fallback:
+                prefills = self._schedule_prefills(budget,
                                                curr_loras,
                                                enable_chunking=False)
-
+                
+        if len(prefills.seq_groups) > 0:
+            logger.info(f"prefill stage!!!!!!")
+            logger.debug(f"prefill sid after _schedule_prefills(): {[s.seq_group.request_id for s in prefills.seq_groups]}")
+        else:
+            logger.info(f"decoding stage!!!!!!")        
+        
         if len(prefills.seq_groups
                ) == 0 and self.scheduler_config.policy == "priority":
             self._schedule_priority_preemption(budget)
@@ -1082,23 +1557,33 @@ class Scheduler:
         # Don't schedule decodes if prefills are scheduled.
         # NOTE: If `_schedule_prefills` doesn't enable chunking, self.running
         # only contains decode requests, not chunked prefills.
+        # NOTE(HONG): is_paused_to_resume is not about preemption requests, but requests that have been paused by Our fallback mechanism
         if len(prefills.seq_groups) == 0:
-            running_scheduled = self._schedule_running(budget,
+            running_scheduled, is_paused_to_resume = self._schedule_running(budget,
                                                        curr_loras,
                                                        enable_chunking=False)
-
+            logger.info(f"Real decoding sequence ids after _schedule_running(): {[s.seq_group.request_id for s in running_scheduled.decode_seq_groups]}")            
             # If any sequence group is preempted, do not swap in any sequence
             # group. because it means there's no slot for new running requests.
-            if len(running_scheduled.preempted) + len(
-                    running_scheduled.swapped_out) == 0:
-                swapped_in = self._schedule_swapped(budget, curr_loras)
-
+            cond1 = len(running_scheduled.preempted) + len(
+                    running_scheduled.swapped_out) + len(
+                    running_scheduled.paused) == 0
+            # if there are no scheduled requests, we can swap in 
+            cond2 = len(running_scheduled.prefill_seq_groups) + len(running_scheduled.decode_seq_groups) == 0
+            if cond1 or cond2:
+                if not self.is_distnsingle_fallback:
+                    if not is_paused_to_resume:
+                        swapped_in = self._schedule_paused(budget, curr_loras, running_scheduled.preempted)                        
+                    
         assert (budget.num_batched_tokens <=
                 self.scheduler_config.max_num_batched_tokens)
         assert budget.num_curr_seqs <= self.scheduler_config.max_num_seqs
 
         # Update waiting requests.
-        self.waiting.extendleft(running_scheduled.preempted)
+        preempt_back = [sg for sg in running_scheduled.preempted
+                if sg not in self.paused_cpu]
+        self.waiting.extendleft(preempt_back)
+        # self.waiting.extendleft(running_scheduled.preempted)
         # Update new running requests.
         if len(prefills.seq_groups) > 0:
             self.running.extend([s.seq_group for s in prefills.seq_groups])
@@ -1113,7 +1598,6 @@ class Scheduler:
         self.swapped.extend(running_scheduled.swapped_out)
         preempted = (len(running_scheduled.preempted) +
                      len(running_scheduled.swapped_out))
-
         # There should be no prefill from running queue because this policy
         # doesn't allow chunked prefills.
         assert len(running_scheduled.prefill_seq_groups) == 0
@@ -1134,6 +1618,8 @@ class Scheduler:
         ignored_seq_groups = prefills.ignored_seq_groups
         ignored_seq_groups.extend(swapped_in.infeasible_seq_groups)
 
+        logger.debug(f"!!!!!!!!!!!!!!! SchedulerOutputs.paused: {running_scheduled.paused}")
+
         return SchedulerOutputs(
             scheduled_seq_groups=scheduled_seq_groups,
             num_prefill_groups=num_prefill_groups,
@@ -1143,9 +1629,12 @@ class Scheduler:
             blocks_to_swap_out=running_scheduled.blocks_to_swap_out,
             blocks_to_copy=blocks_to_copy,
             ignored_seq_groups=ignored_seq_groups,
+            paused_cpu_seq_groups=running_scheduled.paused,
             num_lookahead_slots=running_scheduled.num_lookahead_slots,
             running_queue_size=len(self.running),
             preempted=preempted,
+            solver_time=running_scheduled.solver_time,
+            solver_estimated_time=running_scheduled.solver_estimated_time,
         )
 
     def _schedule_chunked_prefill(self) -> SchedulerOutputs:
@@ -1237,10 +1726,12 @@ class Scheduler:
             swapped_in.blocks_to_copy,
             ignored_seq_groups=prefills.ignored_seq_groups +
             swapped_in.infeasible_seq_groups,
+            paused_cpu_seq_groups=running_scheduled.paused,
             num_lookahead_slots=num_lookahead_slots,
             running_queue_size=len(self.running),
             preempted=(len(running_scheduled.preempted) +
                        len(running_scheduled.swapped_out)),
+            solver_time=running_scheduled.solver_time,
         )
 
     def _schedule(self) -> SchedulerOutputs:
@@ -1248,7 +1739,13 @@ class Scheduler:
         if self.scheduler_config.chunked_prefill_enabled:
             return self._schedule_chunked_prefill()
         else:
-            return self._schedule_default()
+            return self._schedule_default() # block allocations inside 
+
+    def _is_preemption(self, len_decode_seq: int):
+        if self.block_manager.check_next_step_preemption(len_decode_seq):
+            return True
+        else:
+            return False
 
     def _can_append_slots(self, seq_group: SequenceGroup,
                           enable_chunking: bool) -> bool:
@@ -1289,6 +1786,7 @@ class Scheduler:
         # such as self.running, self.swapped, and self.waiting.
         scheduler_start_time = time.perf_counter()
 
+        # block allocation inside _schedule
         scheduler_outputs: SchedulerOutputs = self._schedule()
         now = time.time()
 
@@ -1314,7 +1812,8 @@ class Scheduler:
             seq_data: Dict[int, SequenceData] = {}
             # seq_id -> physical block numbers
             block_tables: Dict[int, List[int]] = {}
-
+            cpu_block_tables: Dict[int, List[int]] = {}
+            cpu_offset: int = 0
             if seq_group.is_encoder_decoder():
                 # Encoder associated with SequenceGroup
                 encoder_seq = seq_group.get_encoder_seq()
@@ -1332,8 +1831,9 @@ class Scheduler:
                 seq_id = seq.seq_id
                 seq_data[seq_id] = seq.data
                 block_tables[seq_id] = self.block_manager.get_block_table(seq)
-                self.block_manager.access_all_blocks_in_seq(seq, now)
-
+                cpu_block_tables[seq_id] = self.block_manager.get_block_table_cpu(seq)
+                self.block_manager.access_all_blocks_in_seq(seq, now) # used in prefix cache (enable_caching == True)
+            cpu_offset = self.block_manager.get_cpu_offset() 
             if self.cache_config.enable_prefix_caching:
                 common_computed_block_nums = (
                     self.block_manager.get_common_computed_block_ids(
@@ -1368,6 +1868,8 @@ class Scheduler:
                     seq_data=seq_data,
                     sampling_params=seq_group.sampling_params,
                     block_tables=block_tables,
+                    cpu_block_tables=cpu_block_tables,
+                    cpu_offset = cpu_offset,
                     do_sample=do_sample,
                     pooling_params=seq_group.pooling_params,
                     token_chunk_size=token_chunk_size,
@@ -1398,6 +1900,7 @@ class Scheduler:
                     seq_data_delta,
                     seq_group.request_id,
                     block_tables,
+                    cpu_block_tables,
                     is_prompt,
                     do_sample=do_sample,
                     token_chunk_size=token_chunk_size,
@@ -1486,7 +1989,12 @@ class Scheduler:
             self._async_stopped.clear()
 
     def _allocate_and_set_running(self, seq_group: SequenceGroup) -> None:
-        self.block_manager.allocate(seq_group)
+        # (xinyue) allocating new sequence here 
+        if self.cache_config.prefetch_mode in ["solver", "flexgen", "flexgen_orig", "distn_single"]: # since we disable distance 0
+            num_gpu_layers = 16
+        else:
+            num_gpu_layers = self.block_manager.num_attention_layers
+        self.block_manager.allocate(seq_group,num_gpu_layers=num_gpu_layers)
         for seq in seq_group.get_seqs(status=SequenceStatus.WAITING):
             seq.status = SequenceStatus.RUNNING
 
@@ -1540,18 +2048,19 @@ class Scheduler:
         # over sequence groups with a single sequence.
         # TODO(woosuk): Support recomputation for sequence groups with multiple
         # sequences. This may require a more sophisticated CUDA kernel.
-        if self.user_specified_preemption_mode is None:
-            if seq_group.get_max_num_running_seqs() == 1:
-                preemption_mode = PreemptionMode.RECOMPUTE
-            else:
-                preemption_mode = PreemptionMode.SWAP
-
-        elif self.user_specified_preemption_mode == "swap":
-            preemption_mode = PreemptionMode.SWAP
-        else:
-            preemption_mode = PreemptionMode.RECOMPUTE
-
-        if self.num_cumulative_preemption % 50 == 0:
+        # if self.user_specified_preemption_mode is None:
+        #     if seq_group.get_max_num_running_seqs() == 1:
+        #         preemption_mode = PreemptionMode.RECOMPUTE
+        #     else:
+        #         preemption_mode = PreemptionMode.SWAP
+        # elif self.user_specified_preemption_mode == "swap":
+        #     preemption_mode = PreemptionMode.SWAP
+        # elif self.user_specified_preemption_mode == "pause":
+        #     preemption_mode = PreemptionMode.PAUSE
+        # else:
+        #     preemption_mode = PreemptionMode.RECOMPUTE
+        preemption_mode = PreemptionMode.PAUSE
+        if self.num_cumulative_preemption % 20 ==0: 
             logger.warning(
                 "Sequence group %s is preempted by %s mode because there is "
                 "not enough KV cache space. This can affect the end-to-end "
@@ -1565,6 +2074,8 @@ class Scheduler:
             self._preempt_by_recompute(seq_group)
         elif preemption_mode == PreemptionMode.SWAP:
             self._preempt_by_swap(seq_group, blocks_to_swap_out)
+        elif preemption_mode == PreemptionMode.PAUSE:
+            self._preempt_by_pause(seq_group)
         else:
             raise AssertionError("Invalid preemption mode.")
         return preemption_mode
@@ -1587,6 +2098,19 @@ class Scheduler:
     ) -> None:
         self._swap_out(seq_group, blocks_to_swap_out)
 
+    def _preempt_by_pause(
+        self,
+        seq_group: SequenceGroup,
+    ) -> List[int]:
+        for seq in seq_group.get_seqs(status=SequenceStatus.RUNNING):
+            seq.status = SequenceStatus.SWAPPED
+        seq_id = seq.seq_id
+        logger.critical(f"Preemption by pause, seq {seq.seq_id}")
+        seq_layers_to_drop = {seq_id:list(range(self.block_manager.num_attention_layers))}
+        logger.debug(f"seq_layers_to_drop:{seq_layers_to_drop}")
+        freed_gpu_blocks = self.block_manager.free_seq_by_layer(seq_layers_to_drop)
+        logger.debug(f"freed_gpu_blocks:{freed_gpu_blocks}")
+        return freed_gpu_blocks
     def _swap_in(
         self,
         seq_group: SequenceGroup,
@@ -1596,7 +2120,17 @@ class Scheduler:
         blocks_to_swap_in.extend(mapping)
         for seq in seq_group.get_seqs(status=SequenceStatus.SWAPPED):
             seq.status = SequenceStatus.RUNNING
-
+    def _reuse(self,
+        seq_group: SequenceGroup
+    ):
+        # only used for requests paused by preemption
+        for seq in seq_group.get_seqs(status=SequenceStatus.SWAPPED):
+            seq.status = SequenceStatus.RUNNING
+            # allocate at least one layer
+            # num_blocks = seq.get_num_computed_tokens()//16
+            self.block_manager.allocate_seq_by_layer(seq.seq_id,0,-1)
+            self.cache_config.gpu_cpu_cache_map[seq.seq_id][0] = 1
+            self.cache_config.gpu_cpu_cache_map[seq.seq_id][1:] = [0] * (self.block_manager.num_attention_layers - 1)
     def _swap_out(
         self,
         seq_group: SequenceGroup,

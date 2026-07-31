@@ -238,7 +238,6 @@ class LLMEngine:
             vllm_config,
             use_cached_outputs,
         )
-
         self.log_stats = log_stats
         self.use_cached_outputs = use_cached_outputs
 
@@ -355,6 +354,9 @@ class LLMEngine:
             for v_id in range(self.parallel_config.pipeline_parallel_size)
         ]
 
+        # HACK(HONG): link block_manager with cache engine 
+        for v_id in range(self.parallel_config.pipeline_parallel_size): 
+            self.model_executor.driver_worker.cache_engine[v_id].register_bm(self.scheduler[v_id].block_manager)
         # Metric Logging.
         if self.log_stats:
             if stat_loggers is not None:
@@ -424,9 +426,9 @@ class LLMEngine:
             num_gpu_blocks = num_gpu_blocks_override
 
         self.cache_config.num_gpu_blocks = num_gpu_blocks
-        self.cache_config.num_cpu_blocks = num_cpu_blocks
-
-        self.model_executor.initialize_cache(num_gpu_blocks, num_cpu_blocks)
+        # NOTE(HONG): automatically setting num_cpu_blocks 2 time larger than num_gpu_blocks to retain all KV tokens in CPU host memory        
+        self.cache_config.num_cpu_blocks = num_gpu_blocks * 2                
+        self.model_executor.initialize_cache(self.cache_config.num_gpu_blocks, self.cache_config.num_cpu_blocks)
         elapsed = time.time() - start
         logger.info(("init engine (profile, create kv cache, "
                      "warmup model) took %.2f seconds"), elapsed)
@@ -1170,6 +1172,14 @@ class LLMEngine:
             seq_group.maybe_set_first_token_time(now)
             if not seq_group.is_prefill():
                 seq_group.set_last_token_time(now)
+            if solver_overhead:=scheduler_outputs.solver_time:
+                seq_group.set_solver_time(solver_overhead)
+            else: 
+                seq_group.set_solver_time(0)
+            if solver_estimate:=scheduler_outputs.solver_estimated_time:
+                seq_group.set_solver_estimated_time(solver_estimate)
+            else: 
+                seq_group.set_solver_estimated_time(100)
             request_output = RequestOutputFactory.create(
                 seq_group,
                 self.seq_id_to_seq_group,
@@ -1375,11 +1385,13 @@ class LLMEngine:
             last_sampled_token_ids = \
                 self._get_last_sampled_token_ids(virtual_engine)
 
+            logger.debug(f"scheduler_outputs: {scheduler_outputs.paused_cpu_seq_groups}")
             execute_model_req = ExecuteModelRequest(
                 seq_group_metadata_list=seq_group_metadata_list,
                 blocks_to_swap_in=scheduler_outputs.blocks_to_swap_in,
                 blocks_to_swap_out=scheduler_outputs.blocks_to_swap_out,
                 blocks_to_copy=scheduler_outputs.blocks_to_copy,
+                paused_cpu_seq_groups=scheduler_outputs.paused_cpu_seq_groups,
                 num_lookahead_slots=scheduler_outputs.num_lookahead_slots,
                 running_queue_size=scheduler_outputs.running_queue_size,
                 finished_requests_ids=finished_requests_ids,
@@ -1391,8 +1403,28 @@ class LLMEngine:
                 execute_model_req.async_callback = self.async_callbacks[
                     virtual_engine]
 
+            self.model_executor.driver_worker.cache_engine[0].resume_distances = self.scheduler[virtual_engine].resume_distances
+            self.model_executor.driver_worker.cache_engine[0].is_distnsingle_fallback = self.scheduler[virtual_engine].is_distnsingle_fallback           
+
+            # (xinyue) worker entry point
             outputs = self.model_executor.execute_model(
                 execute_model_req=execute_model_req)
+            
+            cache_config = self.model_executor.driver_worker.cache_engine[0].cache_config # FIXME Hard code again, although when is multiple virtual engine used?
+            self.scheduler[0].change_cache_config(cache_config)
+
+            # NOTE(HONG): transfer GPU map to scheduler
+            gpu_blocks_per_layer = {}
+            gpu_layers_per_seq = {}
+            gpu_map = self.model_executor.driver_worker.cache_engine[0].mapping.gpu_map
+            for seq_id, layer_blocks in gpu_map.items():
+                # Count blocks and layers only for non-empty layers
+                # Get blocks from first non-empty layer since blocks per layer are identical
+                gpu_blocks_per_layer[seq_id] = next((len(blocks) for blocks in layer_blocks.values() if blocks), 0)
+                gpu_layers_per_seq[seq_id] = sum(1 for blocks in layer_blocks.values() if blocks)
+
+            self.scheduler[0].gpu_blocks_per_layer = gpu_blocks_per_layer
+            self.scheduler[0].gpu_layers_per_seq = gpu_layers_per_seq
 
             # We need to do this here so that last step's sampled_token_ids can
             # be passed to the next iteration for PP.
