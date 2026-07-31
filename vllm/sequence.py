@@ -680,6 +680,8 @@ class SequenceGroup:
 
         self.cached_request_output = None
 
+        self.solver_time = 0.0
+        self.solver_estimated_time=100
     @property
     def prompt(self) -> Optional[str]:
         return self.first_seq.prompt
@@ -788,6 +790,12 @@ class SequenceGroup:
         if (self.metrics.first_token_time is None
                 and self.first_seq.get_output_len() == 1):
             self.metrics.first_token_time = time
+    def set_solver_time(self, time: float) -> None:
+        """Sets the set_solver_time for Request level timings."""
+        self.solver_time = time
+    def set_solver_estimated_time(self, time: float) -> None:
+        """Sets the set_solver_time for Request level timings."""
+        self.solver_estimated_time = time
 
     def maybe_set_first_scheduled_time(self, time: float) -> None:
         """Sets the first scheduled time and time in queue for Request
@@ -875,6 +883,7 @@ class SequenceGroupMetadataDelta(
     seq_data_delta: Dict[int, SequenceDataDelta]
     request_id: str
     block_tables: Dict[int, List[int]]
+    cpu_block_tables: Optional[Dict[int, List[int]]]
     is_prompt: bool
     do_sample: bool = True
     token_chunk_size: Optional[int] = None
@@ -925,6 +934,8 @@ class SequenceGroupMetadata(
     seq_data: Dict[int, SequenceData]
     sampling_params: Optional[SamplingParams]
     block_tables: Dict[int, List[int]]
+    cpu_block_tables: Optional[Dict[int, List[int]]]
+    cpu_offset: int
     do_sample: bool = True
     pooling_params: Optional[PoolingParams] = None
     lora_request: Optional[LoRARequest] = None
@@ -1254,6 +1265,8 @@ class ExecuteModelRequest(
     # The sequence group metadata list.
     seq_group_metadata_list: List[Union[SequenceGroupMetadata,
                                         SequenceGroupMetadataDelta]]
+    paused_cpu_seq_groups: List[SequenceGroup]
+    
     # Blocks to swap in. List of CPU -> GPU block number.
     blocks_to_swap_in: List[Tuple[int,
                                   int]] = msgspec.field(default_factory=list)
@@ -1262,6 +1275,9 @@ class ExecuteModelRequest(
                                    int]] = msgspec.field(default_factory=list)
     # Blocks to copy. Source to dest block.
     blocks_to_copy: List[Tuple[int, int]] = msgspec.field(default_factory=list)
+    
+    # Paused sequence groups whose gpu blocks are immediately dropped.
+    
     # Virtual engine ID for pipeline parallel.
     virtual_engine: int = 0
     # The number of slots for lookahead decoding.
@@ -1324,8 +1340,9 @@ class ExecuteModelRequest(
             finished_requests_ids=self.finished_requests_ids,
             last_sampled_token_ids=self.last_sampled_token_ids.clone()
             if self.last_sampled_token_ids is not None else None,
-            async_callback=self.async_callback)
-
+            async_callback=self.async_callback,
+            paused_cpu_seq_groups=self.paused_cpu_seq_groups.copy(),
+        )
 
 @dataclass
 class SequenceGroupBase:

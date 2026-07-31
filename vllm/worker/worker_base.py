@@ -247,16 +247,78 @@ class LocalOrDistributedWorkerBase(WorkerBase):
         assert not self.is_driver_worker
         broadcast_data = broadcast_tensor_dict(src=0)
         if not broadcast_data:
+            logger.debug("[worker] received empty broadcast data")
             return None
-
+        
+        logger.debug(f"[worker][broadcast_data keys] {list(broadcast_data.keys())}")
         worker_input = WorkerInput.from_broadcasted_tensor_dict(broadcast_data)
+    
+        # pause_layers = broadcast_data.pop('pause_layers')
+        # resume_layers = broadcast_data.pop('resume_layers')
+        cache_plan = broadcast_data.pop('cache_plan')
+        dist_dict = broadcast_data.pop('dist_dict')
+        sid2row = broadcast_data.pop('sid2row')
+        # bm = broadcast_data.pop('bm')
+        new_gpu_blocks = broadcast_data.pop('new_gpu_blocks')
+        cached_all_token_ids  = broadcast_data.pop('cached_all_token_ids')
+
+        # logger.debug(f"[worker][pause_layers ] {pause_layers}")
+        # logger.debug(f"[worker][resume_layers] {resume_layers}")
+        logger.debug(f"[worker][cache_plan   ] dealloc={cache_plan.dealloc_layers}, alloc={cache_plan.alloc_layers}, resize={cache_plan.prefetch_resize}, pause={cache_plan.pause_layers}")
+        logger.debug(f"[worker][dist_dict    ] {dist_dict}")
+        logger.debug(f"[worker][sid2row      ] {sid2row}")
+        # logger.debug(f"[worker][bm           ] {bm}")
+        logger.debug(f"[worker][new_gpu_blocks] {new_gpu_blocks}")
+        logger.debug(f"[worker][cached_ids   ] {cached_all_token_ids['mappings'].keys()} -> token count {len(cached_all_token_ids['token_ids'])}")
+
         model_input = (
             self.model_runner.make_model_input_from_broadcasted_tensor_dict(
                 broadcast_data))
 
         kwargs = extract_previous_hidden_states(broadcast_data)
 
-        return model_input, worker_input, kwargs
+        cache_engine = self.cache_engine[worker_input.virtual_engine]
+
+        if cache_plan.dealloc_layers or cache_plan.alloc_layers or cache_plan.prefetch_resize or cache_plan.pause_layers:
+            logger.debug(f"[worker] executing cache_plan on engine#{worker_input.virtual_engine}")
+            cache_engine.execute_cache_plan(cache_plan, model_input.attn_metadata, sid2row, new_gpu_blocks)
+        
+        return model_input, worker_input, kwargs, cached_all_token_ids
+
+    def prepare_cache_plan(
+        self,
+        cache_engine,
+        attn_meta,
+        seq_group_metadata,
+        finished_requests,
+        paused_cpu_seq_groups
+    ):  # called only on driver
+        # 1. update mapping
+        logger.debug(f"================ [driver] start prepare_cache_plan() ================")
+        cache_engine.update_mapping(attn_meta, seq_group_metadata,
+                                    finished_requests, paused_cpu_seq_groups)        
+
+        # 3. build cache plan
+        total_context_lens = attn_meta.seq_lens
+        is_decoding = attn_meta.decode_metadata is not None
+        logger.debug(f"[driver] is_decoding: {is_decoding}")
+        cache_plan, dist = cache_engine.build_cache_plan(seq_group_metadata, total_context_lens, is_decoding, cache_engine.pause_and_resume)
+        # pack into broadcastable structure
+        plan_data = {            
+            'cache_plan': cache_plan,
+            'dist_dict': dist,
+            'sid2row': cache_engine.mapping.sid2row,
+        }
+        new_gpu_blocks = []
+        if cache_plan.dealloc_layers or cache_plan.alloc_layers or cache_plan.prefetch_resize or cache_plan.pause_layers:
+            new_gpu_blocks=cache_engine._execute_plan(cache_plan, seq_group_metadata, attn_meta)
+            cache_engine.mapping.prev_dist_dict = dist
+        plan_data['new_gpu_blocks'] = new_gpu_blocks
+
+        cache_engine._sync_active_gpu_cpu_map(cache_engine.mapping.seq_row_order)    
+
+        logger.debug(f"================ [driver] finish prepare_cache_plan() ================")
+        return plan_data
 
     def _get_driver_input_and_broadcast(
         self, execute_model_req: ExecuteModelRequest
@@ -274,10 +336,45 @@ class LocalOrDistributedWorkerBase(WorkerBase):
 
         kwargs = extract_previous_hidden_states(execute_model_req)
 
+        req_ids = [seq_group_metadata.request_id for seq_group_metadata in execute_model_req.seq_group_metadata_list]
+        req_to_seq_ids = model_input.request_ids_to_seq_ids
+        
+        cached_all_token_ids = []
+        cached_all_position_ids = []
+        req_to_seq_mapping = {}
+        for i, request_id in enumerate(req_ids):
+            seq_ids = req_to_seq_ids[request_id]
+            for seq_id in seq_ids:
+                st = len(cached_all_token_ids)
+                token_ids = execute_model_req.seq_group_metadata_list[i].seq_data[seq_id]._cached_all_token_ids
+                cached_all_token_ids.extend(token_ids)
+                cached_all_position_ids.extend(range(len(token_ids)))
+                en = len(cached_all_token_ids)
+                req_to_seq_mapping[(request_id, seq_id)] = (st, en)
+        cached_all_token_ids = {'token_ids': cached_all_token_ids,'positions':torch.tensor(cached_all_position_ids), 'mappings': req_to_seq_mapping}
+        
+        step = 500
+        if cached_all_token_ids is not None and len(cached_all_token_ids['token_ids']) % step == 0:            
+            logger.debug(f"cached_all_token_ids: {len(cached_all_token_ids['token_ids'])}")
+        logger.debug(f"paused_cpu_seq_groups: {execute_model_req.paused_cpu_seq_groups}")
+        if len(execute_model_req.paused_cpu_seq_groups) > 0:
+            logger.debug(f"paused_cpu_seq_groups: {execute_model_req.paused_cpu_seq_groups}")
+        
+        # build & broadcast plans
+        plan_data = self.prepare_cache_plan(
+            self.cache_engine[worker_input.virtual_engine],            
+            model_input.attn_metadata,
+            execute_model_req.seq_group_metadata_list,
+            execute_model_req.finished_requests_ids,
+            execute_model_req.paused_cpu_seq_groups
+        )
+
         if self.do_metadata_broadcast:
             broadcast_data = worker_input.as_broadcastable_tensor_dict()
             broadcast_data.update(model_input.as_broadcastable_tensor_dict())
             broadcast_data.update(kwargs)
+            broadcast_data.update(plan_data)
+            broadcast_data['cached_all_token_ids'] = cached_all_token_ids
             broadcast_tensor_dict(broadcast_data, src=0)
 
         if execute_model_req.async_callback:
@@ -285,7 +382,7 @@ class LocalOrDistributedWorkerBase(WorkerBase):
                 model_input,
                 async_callback=execute_model_req.async_callback)
 
-        return model_input, worker_input, kwargs
+        return model_input, worker_input, kwargs, cached_all_token_ids
 
     def prepare_input(
         self,
@@ -309,6 +406,7 @@ class LocalOrDistributedWorkerBase(WorkerBase):
         else:
             return self._get_worker_input_from_broadcast()
 
+    # (xinyue) called in llm_engine
     def execute_model(
         self,
         execute_model_req: Optional[ExecuteModelRequest] = None,
@@ -321,7 +419,7 @@ class LocalOrDistributedWorkerBase(WorkerBase):
         if inputs is None:
             return None
 
-        model_input, worker_input, kwargs = inputs
+        model_input, worker_input, kwargs, cached_all_token_ids = inputs
         num_steps = worker_input.num_steps
 
         self.execute_worker(worker_input)
@@ -340,16 +438,27 @@ class LocalOrDistributedWorkerBase(WorkerBase):
                     and self.observability_config.collect_model_execute_time):
                 orig_model_execute_time = intermediate_tensors.tensors.get(
                     "model_execute_time", torch.tensor(0)).item()
+            
+        """ 
+            kv_caches layout: [|<-        32 GPU layers        ->|<-next offloaded layer->|]
+            For each offloaded layer i, kv_caches[i] is assigned to None. 
+            The next offloaded layer is always stored at kv_caches[-1], if prefetch is not done yet, it is None. 
+        """        
 
+        kv_caches=self.kv_cache[worker_input.virtual_engine] if self.kv_cache is not None else None,
+        kv_caches_cpu=self.kv_cache_cpu[worker_input.virtual_engine] if self.kv_cache_cpu is not None else None,
         output = self.model_runner.execute_model(
             model_input=model_input,
+            cached_all_token_ids=cached_all_token_ids,
             kv_caches=self.kv_cache[worker_input.virtual_engine]
             if self.kv_cache is not None else None,
+            kv_caches_cpu=self.kv_cache_cpu[worker_input.virtual_engine]
+            if self.kv_cache_cpu is not None else None,
+            gpu_cpu_cache_map=self.cache_engine[worker_input.virtual_engine].active_gpu_cpu_cache_map,
             intermediate_tensors=intermediate_tensors,
             num_steps=num_steps,
             **kwargs,
         )
-
         model_execute_time = time.perf_counter() - start_time
         if not get_pp_group().is_last_rank:
             # output is IntermediateTensors
@@ -408,6 +517,7 @@ class LocalOrDistributedWorkerBase(WorkerBase):
 
 
 class WorkerWrapperBase:
+    
     """
     The whole point of this class is to lazily initialize the worker.
     We first instantiate the WorkerWrapper, which remembers the worker module
@@ -453,6 +563,11 @@ class WorkerWrapperBase:
             self.vllm_config.parallel_config.worker_cls)
         self.worker = worker_class(*args, **kwargs)
         assert self.worker is not None
+
+        # from vllm.llm_engine import LLMEngine
+        # engine = LLMEngine._instance  
+        # for v_id in range(engine.parallel_config.pipeline_parallel_size):
+        #     self.worker.cache_engine[v_id].register_bm(engine.scheduler[v_id].block_manager)
 
     def execute_method(self, method: str, *args, **kwargs):
         try:

@@ -197,7 +197,19 @@ class EngineArgs:
     kv_transfer_config: Optional[KVTransferConfig] = None
 
     generation_config: Optional[str] = None
-
+    
+    # KV offload config
+    prefetch_mode: Optional[str] = None
+    prefetch_distance: Optional[int] = None
+    is_monolithic_distn: bool = False
+    flattened_cache: bool = False
+    merge_prefetch_buffer: bool = True
+    pause_and_resume: bool = False
+    pause_strategy: str = "none"
+    uniform_solver: bool = False
+    static_batching: bool = False
+    removable_cache: bool = False
+    
     def __post_init__(self):
         if not self.tokenizer:
             self.tokenizer = self.model
@@ -954,6 +966,15 @@ class EngineArgs:
             "If set to 'auto', the generation config will be automatically "
             "loaded from model. If set to a folder path, the generation config "
             "will be loaded from the specified folder path.")
+        
+        
+        # SR config
+        parser.add_argument(
+            "--is-monolithic-distn",
+            type=bool,
+            default=False,
+            help="SR configuration: monolithic distn."
+        )
 
         return parser
 
@@ -1059,6 +1080,16 @@ class EngineArgs:
             sliding_window=model_config.get_sliding_window(),
             enable_prefix_caching=self.enable_prefix_caching,
             cpu_offload_gb=self.cpu_offload_gb,
+            is_monolithic_distn=self.is_monolithic_distn,
+            prefetch_mode=self.prefetch_mode,
+            prefetch_distance=self.prefetch_distance,
+            flattened_cache=self.flattened_cache,   
+            merge_prefetch_buffer=self.merge_prefetch_buffer,
+            pause_and_resume=self.pause_and_resume,
+            pause_strategy=self.pause_strategy,
+            uniform_solver=self.uniform_solver,
+            static_batching=self.static_batching,
+            removable_cache=self.removable_cache,
         )
         parallel_config = ParallelConfig(
             pipeline_parallel_size=self.pipeline_parallel_size,

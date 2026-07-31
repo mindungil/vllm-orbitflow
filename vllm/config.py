@@ -4,6 +4,7 @@ import enum
 import hashlib
 import json
 import os
+from collections import defaultdict
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -986,6 +987,20 @@ class CacheConfig:
         sliding_window: Optional[int] = None,
         enable_prefix_caching: bool = False,
         cpu_offload_gb: float = 0,
+        
+        # dist-n configs
+        is_monolithic_distn: bool = False,
+        prefetch_mode: str = "none",
+        prefetch_distance: Optional[int] = None,
+        merge_prefetch_buffer: bool = True,
+        flattened_cache: bool = False,
+        pause_and_resume: bool = False,
+        pause_strategy: str = "none",
+        uniform_solver: bool = False,
+        static_batching: bool = False,
+        removable_cache: bool = False,
+        num_layers: int = 32, 
+        need_solver: bool = False,
     ) -> None:
         self.block_size = block_size
         self.gpu_memory_utilization = gpu_memory_utilization
@@ -996,6 +1011,18 @@ class CacheConfig:
         self.sliding_window = sliding_window
         self.enable_prefix_caching = enable_prefix_caching
         self.cpu_offload_gb = cpu_offload_gb
+        # dist-n configs 
+        self.is_monolithic_distn = is_monolithic_distn
+        self.prefetch_mode = prefetch_mode
+        self.prefetch_distance = prefetch_distance
+        self.flattened_cache = flattened_cache 
+        self.merge_prefetch_buffer = merge_prefetch_buffer 
+        self.pause_and_resume = pause_and_resume
+        self.pause_strategy = pause_strategy
+        self.uniform_solver = uniform_solver
+        self.static_batching = static_batching
+        self.removable_cache = removable_cache
+        self.gpu_cpu_cache_map: Dict[int, List[int]] = defaultdict(list)
 
         self._verify_args()
         self._verify_cache_dtype()

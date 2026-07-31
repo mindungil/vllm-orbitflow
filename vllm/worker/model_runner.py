@@ -57,7 +57,7 @@ from vllm.worker.model_runner_base import (
     _add_sampling_metadata_broadcastable_dict,
     _init_attn_metadata_from_tensor_dict,
     _init_sampling_metadata_from_tensor_dict, dump_input_when_exception)
-
+from copy import copy
 if TYPE_CHECKING:
     from vllm.attention.backends.abstract import AttentionBackend
 
@@ -72,6 +72,52 @@ TModelInputForGPU = TypeVar('TModelInputForGPU', bound="ModelInputForGPU")
 # For now, bump up cache limits for recompilations during CUDA graph warmups.
 torch._dynamo.config.cache_size_limit = 128
 torch._dynamo.config.accumulated_cache_size_limit = 128
+
+
+def build_layer_metadata(attn_meta):
+    """Return List[FlashAttentionMetadata], one object per layer.
+
+    All fields are *shared* except .block_tables and .slot_mapping,
+    which become layer-specific *views* (no data copy)."""
+    bt  = attn_meta.block_tables          # (S, L, B) or (S, 0) 
+    cbt  = attn_meta.cpu_block_tables          # (S, L, B) or (S, 0) 
+    sm  = attn_meta.slot_mapping          # (L, B)
+    csm  = attn_meta.cpu_slot_mapping          # (L, B)
+    attn_meta._cached_prefill_metadata=None # FIXME (xinyue) if attn_meta.prefill_meta called before this function, the cached version will be wrong
+    attn_meta._cached_decode_metadata=None # FIXME (xinyue) if attn_meta.decode_meta called before this function, the cached version will be wrong
+    L   = sm.size(0)
+    sm_ndim = sm.ndim
+    layer_metas = []
+    
+    if sm_ndim == 1:
+        for l in range(L):
+            meta_l = copy(attn_meta)     # shallow copy, O(1)
+            meta_l.block_tables = bt  # view: (S, 0)
+            meta_l.slot_mapping = sm.select(0, l)   # view: (B,)
+            layer_metas.append(meta_l)
+    elif sm_ndim == 2:
+        for l in range(L):
+            meta_l = copy(attn_meta)     # shallow copy, O(1)
+            if bt.ndim == 3:
+                if bt.size(1) == 0:                       # no blocks yet
+                    # create an empty (S, 0) view without touching dim-1
+                    meta_l.block_tables = bt
+                else:
+                    meta_l.block_tables = bt.select(1, l) # (S, B) view
+            else:                                              # already 2-D
+                meta_l.block_tables = bt 
+            meta_l.slot_mapping = sm.select(0, l)   # view: (B,)
+            if cbt is not None and cbt.ndim == 3:
+                if bt.size(1) == 0:                       # no blocks yet
+                    meta_l.cpu_block_tables = cbt
+                else:
+                    meta_l.cpu_block_tables = cbt.select(1, l)
+            meta_l.cpu_slot_mapping = csm.select(0, l)   # view: (B,)
+            layer_metas.append(meta_l)
+    else: 
+        return attn_meta # fall back 
+    
+    return layer_metas
 
 
 @dataclass(frozen=True)
@@ -214,6 +260,8 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
             seq_ids: List[int],
             is_prompt: bool,
             block_tables: Optional[Dict[int, List[int]]],
+            cpu_block_tables: Optional[Dict[int, List[int]]],
+            cpu_offset: int,
             computed_block_nums: List[int],
             n_seqs: int = 0,
 
@@ -266,6 +314,8 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
             self.request_id = request_id
             self.is_prompt = is_prompt
             self.block_tables = block_tables
+            self.cpu_block_tables = cpu_block_tables
+            self.cpu_offset = cpu_offset 
             self.computed_block_nums = computed_block_nums
             self.n_seqs = n_seqs
             self.encoder_seq_len = encoder_seq_len
@@ -405,6 +455,8 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
             seq_ids=[0] * num_seqs,
             is_prompt=True,
             block_tables=None,
+            cpu_block_tables=None,
+            cpu_offset=0,
             computed_block_nums=[])
 
     def init_cached_inter_data(self, *args, **kwargs):
@@ -732,19 +784,19 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
 
         if self.runner.model_config.is_encoder_decoder:
             encoder_seq_len = seq_group_metadata.encoder_seq_data.get_len()
-
         inter_data = self.init_cached_inter_data(
             request_id=seq_group_metadata.request_id,
             seq_ids=seq_ids,
             is_prompt=is_prompt,
             block_tables=seq_group_metadata.block_tables,
+            cpu_block_tables=seq_group_metadata.cpu_block_tables,
+            cpu_offset=seq_group_metadata.cpu_offset,
             computed_block_nums=seq_group_metadata.computed_block_nums,
             reinit=True,
             reinit_use_defaults=True,
             encoder_seq_len=encoder_seq_len)
 
         self.inter_data_list.append(inter_data)
-
         for seq_idx in range(n_seqs):
             for per_seq_fn in self.per_seq_compute_fns:
                 per_seq_fn(inter_data, seq_idx, seq_group_metadata)
@@ -814,6 +866,7 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
         create on-device tensors.
         """
         # Combine and flatten intermediate data.
+        
         input_tokens = []
         token_types = []
         for inter_data in self.inter_data_list:
@@ -916,7 +969,6 @@ class ModelInputForGPUBuilder(ModelRunnerInputBuilderBase[ModelInputForGPU]):
         # Attention metadata.
         attn_metadata = self.attn_metadata_builder.build(
             seq_lens, query_lens, cuda_graph_pad_size, batch_size)
-
         # LoRA data.
         lora_requests = set()
         lora_mapping = None
@@ -1232,6 +1284,8 @@ class GPUModelRunnerBase(ModelRunnerBase[TModelInputForGPU]):
         # Enable top-k sampling to reflect the accurate memory usage.
         sampling_params = SamplingParams(top_p=0.99, top_k=self.vocab_size - 1)
         max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens
+        # HACK(HONG): Need to check later 
+        max_num_batched_tokens = self.scheduler_config.max_num_batched_tokens // 2
         max_num_seqs = self.scheduler_config.max_num_seqs
         # This represents the maximum number of different requests
         # that will have unique loras, an therefore the max amount of memory
@@ -1298,6 +1352,8 @@ class GPUModelRunnerBase(ModelRunnerBase[TModelInputForGPU]):
                 seq_data={group_id: dummy_data.seq_data},
                 sampling_params=sampling_params,
                 block_tables=None,
+                cpu_block_tables=None,
+                cpu_offset=0,
                 lora_request=dummy_lora_requests_per_seq[group_id]
                 if dummy_lora_requests_per_seq else None,
                 multi_modal_data=dummy_data.multi_modal_data,
@@ -1318,6 +1374,10 @@ class GPUModelRunnerBase(ModelRunnerBase[TModelInputForGPU]):
             torch.tensor([], dtype=torch.float32, device=self.device)
             for _ in range(num_layers)
         ]
+        kv_caches_cpu = [
+            torch.tensor([], dtype=torch.float32, device="cpu", pin_memory=True)
+            for _ in range(num_layers)
+        ]
         finished_requests_ids = [seq.request_id for seq in seqs]
         model_input = self.prepare_model_input(
             seqs, finished_requests_ids=finished_requests_ids)
@@ -1328,7 +1388,8 @@ class GPUModelRunnerBase(ModelRunnerBase[TModelInputForGPU]):
                 dtype=self.model_config.dtype,
                 device=self.device)
 
-        self.execute_model(model_input, kv_caches, intermediate_tensors)
+        gpu_cpu_cache_map = {seq_id:[1,]*num_layers for seq_id in range(max_num_seqs)}
+        self.execute_model(model_input, [0,], kv_caches, kv_caches_cpu, gpu_cpu_cache_map, intermediate_tensors)
         torch.cuda.synchronize()
         return
 
@@ -1615,11 +1676,14 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
                                    virtual_engine=virtual_engine)
 
     @torch.inference_mode()
-    @dump_input_when_exception(exclude_args=[0], exclude_kwargs=["self"])
+    # @dump_input_when_exception(exclude_args=[0], exclude_kwargs=["self"]) # Xinyue temporarily disabled input dump 
     def execute_model(
         self,
         model_input: ModelInputForGPUWithSamplingMetadata,
+        cached_all_token_ids: List[int],
         kv_caches: List[torch.Tensor],
+        kv_caches_cpu: List[torch.Tensor],       
+        gpu_cpu_cache_map: Dict[int, List[int]], 
         intermediate_tensors: Optional[IntermediateTensors] = None,
         num_steps: int = 1,
     ) -> Optional[Union[List[SamplerOutput], IntermediateTensors]]:
@@ -1645,6 +1709,7 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
         assert model_input.attn_metadata is not None
         prefill_meta = model_input.attn_metadata.prefill_metadata
         decode_meta = model_input.attn_metadata.decode_metadata
+        
         # TODO(andoorve): We can remove this once all
         # virtual engines share the same kv cache.
         virtual_engine = model_input.virtual_engine
@@ -1686,18 +1751,26 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
             model_forward_start.record()
 
         if not bypass_model_exec:
-            with set_forward_context(model_input.attn_metadata,
-                                     self.vllm_config):
+            if  model_input.attn_metadata.slot_mapping.ndim == 2: 
+                layer_metas = build_layer_metadata(model_input.attn_metadata)
+            else:
+                layer_metas = model_input.attn_metadata # profile run
+
+            with set_forward_context(layer_metas, self.vllm_config):
                 hidden_or_intermediate_states = model_executable(
                     input_ids=model_input.input_tokens,
                     positions=model_input.input_positions,
+                    cached_all_token_ids = cached_all_token_ids,
                     kv_caches=kv_caches,
-                    attn_metadata=model_input.attn_metadata,
+                    kv_caches_cpu=kv_caches_cpu,                    
+                    gpu_cpu_cache_map=gpu_cpu_cache_map,
+                    attn_metadata=layer_metas,
                     intermediate_tensors=intermediate_tensors,
                     **MultiModalKwargs.as_kwargs(multi_modal_kwargs,
                                                  device=self.device),
                     **seqlen_agnostic_kwargs)
 
+        # DEBUG XINYUE MA 
         if (self.observability_config is not None
                 and self.observability_config.collect_model_forward_time):
             model_forward_end.record()

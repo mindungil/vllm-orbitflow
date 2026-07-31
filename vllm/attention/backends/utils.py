@@ -12,7 +12,8 @@ from vllm.attention import (AttentionMetadata, AttentionMetadataBuilder,
 from vllm.attention.backends.abstract import AttentionType
 from vllm.multimodal import MultiModalPlaceholderMap
 from vllm.utils import async_tensor_h2d, make_tensor_with_pad
-
+from vllm.logger import init_logger
+logger = init_logger(__name__)
 if TYPE_CHECKING:
     from vllm.worker.model_runner_base import ModelRunnerBase
 
@@ -56,7 +57,12 @@ def _compute_slot_mapping_python(slot_mapping: List[int],
                                  block_table: List[int], range_start: int,
                                  range_end: int, block_size: int):
     for i in range(range_start, range_end):
-        block_number = block_table[i // block_size]
+        try:
+            block_number = block_table[i // block_size]
+        except: 
+            logger.critical(f"block_table: {block_table}, i: {i}, block_size: {block_size}")
+            logger.critical(f"range_start: {range_start}, range_end: {range_end}")
+            
         block_offset = i % block_size
         slot = block_number * block_size + block_offset
         slot_mapping.append(slot)
@@ -74,7 +80,40 @@ def _compute_slot_mapping_numpy(slot_mapping: List[int],
     seq_slot_mapping_array += block_offset
     slot_mapping.extend(seq_slot_mapping_array)
 
+def _bt_dim(bt) -> int:
+    """
+    Generic dimension detector for vLLM block-table containers.
 
+    Returns
+    -------
+    0  –  empty (`None`, `{}`, `[]`)
+    1  –  flat list  (rare, e.g. profiling stubs `[]` or `[int,…]`)
+    2  –  list-of-list      *or*  dict → list
+    3  –  list-of-list-of-list  *or*  dict → list-of-list
+    """
+    # --------- Handle trivially empty objects -----------------------
+    if bt is None:
+        return 0
+    if isinstance(bt, (list, dict)) and len(bt) == 0:
+        return 0
+
+    dim = 0
+    cur = bt
+
+    # --------- Dict layer counts as one dimension -------------------
+    if isinstance(cur, dict):
+        dim += 1
+        cur = next(iter(cur.values()))    # take any sequence’s entry
+
+    # --------- Count nested list levels -----------------------------
+    while isinstance(cur, list):
+        dim += 1
+        if not cur:                       # empty inner list
+            break
+        cur = cur[0]
+
+    return dim
+# TODO(xinyue) now block tables for each sequence could be a list of int (mapping for each layer )
 def compute_slot_mapping(is_profile_run: bool, slot_mapping: List[int],
                          seq_id: int, seq_len: int, context_len: int,
                          start_idx: int, block_size: int,
@@ -112,8 +151,6 @@ def compute_slot_mapping(is_profile_run: bool, slot_mapping: List[int],
     else:
         _compute_slot_mapping_numpy(slot_mapping, block_table, range_start,
                                     range_end, block_size)
-
-
 TAttentionMetadata = TypeVar("TAttentionMetadata", bound='AttentionMetadata')
 
 

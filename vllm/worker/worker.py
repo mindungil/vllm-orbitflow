@@ -22,12 +22,17 @@ from vllm.prompt_adapter.request import PromptAdapterRequest
 from vllm.sequence import (ExecuteModelRequest, IntermediateTensors,
                            SequenceGroupMetadata, SequenceGroupMetadataDelta)
 from vllm.utils import GiB_bytes, memory_profiling
-from vllm.worker.cache_engine import CacheEngine
+from vllm.worker.cache_engine import CacheEngine, FlattenedCacheEngine
+from vllm.worker.cache_engine_base import CacheEngineBase
 from vllm.worker.enc_dec_model_runner import EncoderDecoderModelRunner
 from vllm.worker.model_runner import GPUModelRunnerBase, ModelRunner
 from vllm.worker.pooling_model_runner import PoolingModelRunner
 from vllm.worker.worker_base import (LocalOrDistributedWorkerBase, WorkerBase,
                                      WorkerInput)
+
+import psutil
+
+import time
 
 logger = init_logger(__name__)
 
@@ -90,7 +95,7 @@ class Worker(LocalOrDistributedWorkerBase):
 
         # Uninitialized cache engine. Will be initialized by
         # initialize_cache.
-        self.cache_engine: List[CacheEngine]
+        self.cache_engine: List[CacheEngineBase]
         # Initialize gpu_cache as pooling models don't initialize kv_caches
         self.gpu_cache: Optional[List[List[torch.Tensor]]] = None
         self._seq_group_metadata_cache: Dict[str, SequenceGroupMetadata] = {}
@@ -216,9 +221,12 @@ class Worker(LocalOrDistributedWorkerBase):
             num_gpu_blocks = 0
             num_cpu_blocks = 0
         else:
-            num_gpu_blocks = int(available_kv_cache_memory // cache_block_size)
-            num_cpu_blocks = int(self.cache_config.swap_space_bytes //
-                                 cache_block_size)
+            num_gpu_blocks = int(available_kv_cache_memory // cache_block_size)            
+            # NOTE(HONG): x * 2MB (cache_block_size including all layers) for llama-3-70b
+            # NOTE(HONG): x * 5MB (cache_block_size including all layers) for llama-3-70b
+            num_cpu_blocks = 5 * self.model_config.get_num_layers(self.parallel_config) if self.cache_config.flattened_cache else 5
+            # num_cpu_blocks = int(self.cache_config.swap_space_bytes //
+            #                      cache_block_size)
         num_gpu_blocks = max(num_gpu_blocks, 0)
         num_cpu_blocks = max(num_cpu_blocks, 0)
 
@@ -263,6 +271,7 @@ class Worker(LocalOrDistributedWorkerBase):
 
         This also warms up the model, which may record CUDA graphs.
         """
+        # Xinyue, modify cache size verification to be aware of num layers 
         raise_if_cache_size_invalid(num_gpu_blocks,
                                     self.cache_config.block_size,
                                     self.cache_config.is_attention_free,
@@ -274,17 +283,34 @@ class Worker(LocalOrDistributedWorkerBase):
         self._init_cache_engine()
         self._warm_up_model()
 
-    def _init_cache_engine(self):
-        assert self.cache_config.num_gpu_blocks is not None
-        self.cache_engine = [
-            CacheEngine(self.cache_config, self.model_config,
-                        self.parallel_config, self.device_config)
-            for _ in range(self.parallel_config.pipeline_parallel_size)
-        ]
+    def _init_cache_engine(self): # FIXME target to fix Xinyue 
+        assert self.cache_config.num_gpu_blocks is not None        
+        if self.cache_config.flattened_cache:
+            self.cache_engine = [
+                FlattenedCacheEngine(
+                self.cache_config, self.model_config, self.parallel_config,
+                self.device_config)
+            ]
+        else:
+            self.cache_engine = [
+                CacheEngine(self.cache_config, self.model_config,
+                            self.parallel_config, self.device_config)
+                for _ in range(self.parallel_config.pipeline_parallel_size)
+            ]
         self.gpu_cache = [
             self.cache_engine[ve].gpu_cache
             for ve in range(self.parallel_config.pipeline_parallel_size)
         ]
+        # Pretty-print shapes of every tensor in the GPU cache
+        all_shapes = ", ".join(str(t.shape)                 # e.g. "(1024, 2, 32, 16, 128)"
+                            for tensors in self.gpu_cache  # list per pipeline stage
+                            for t in tensors)              # each tensor in that stage
+        logger.info(f"gpu_cache shapes: {all_shapes}")
+        self.cpu_cache = [
+            self.cache_engine[ve].cpu_cache
+            for ve in range(self.parallel_config.pipeline_parallel_size)
+        ]
+        logger.info(f"cpu_cache shape:{self.cpu_cache[0][0].shape}")
 
     def _warm_up_model(self) -> None:
         if not self.model_config.enforce_eager:
@@ -300,6 +326,11 @@ class Worker(LocalOrDistributedWorkerBase):
     @property
     def kv_cache(self) -> Optional[List[List[torch.Tensor]]]:
         return self.gpu_cache
+    
+    @property
+    def kv_cache_cpu(self) -> Optional[List[List[torch.Tensor]]]:
+        return self.cpu_cache
+    
 
     @torch.inference_mode()
     def prepare_worker_input(
@@ -393,6 +424,7 @@ class Worker(LocalOrDistributedWorkerBase):
         execute_model_req: ExecuteModelRequest,
         intermediate_tensors: Optional[IntermediateTensors] = None,
     ) -> Optional[List[SamplerOutput]]:
+        
         if execute_model_req is not None:
             new_seq_group_metadata_list = self._get_cached_seq_group_metadata(
                 execute_model_req.seq_group_metadata_list,
@@ -494,10 +526,10 @@ def raise_if_cache_size_invalid(num_gpu_blocks, block_size, is_attention_free,
                          "Try increasing `gpu_memory_utilization` when "
                          "initializing the engine.")
     max_seq_len = block_size * num_gpu_blocks
-    if not is_attention_free and max_model_len > max_seq_len:
-        raise ValueError(
-            f"The model's max seq len ({max_model_len}) "
-            "is larger than the maximum number of tokens that can be "
-            f"stored in KV cache ({max_seq_len}). Try increasing "
-            "`gpu_memory_utilization` or decreasing `max_model_len` when "
-            "initializing the engine.")
+    # if not is_attention_free and max_model_len > max_seq_len:
+    #     raise ValueError(
+    #         f"The model's max seq len ({max_model_len}) "
+    #         "is larger than the maximum number of tokens that can be "
+    #         f"stored in KV cache ({max_seq_len}). Try increasing "
+    #         "`gpu_memory_utilization` or decreasing `max_model_len` when "
+    #         "initializing the engine.")

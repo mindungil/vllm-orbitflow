@@ -14,6 +14,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.platforms import _Backend, current_platform
 from vllm.utils import direct_register_custom_op
+from copy import copy
 
 
 class Attention(nn.Module):
@@ -126,7 +127,10 @@ class Attention(nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         kv_cache: torch.Tensor,
+        kv_cache_cpu: torch.Tensor,
+        layer: int,
         attn_metadata: AttentionMetadata,
+        is_recomp: bool = False,
         attn_type: str = AttentionType.DECODER,
     ) -> torch.Tensor:
 
@@ -141,6 +145,9 @@ class Attention(nn.Module):
                                      attn_type=attn_type)
         elif self.use_output:
             output = torch.empty_like(query)
+            # if is_recomp is True:
+                # output = output[-1:].clone()
+                # output = output.clone()
             hidden_size = query.size(-1)
             # Reshape the query, key, and value tensors.
             # NOTE(woosuk): We do this outside the custom op to minimize the
@@ -152,7 +159,7 @@ class Attention(nn.Module):
             if value is not None:
                 value = value.view(-1, self.num_kv_heads, self.head_size)
             torch.ops.vllm.unified_attention_with_output(
-                query, key, value, output, kv_cache, attn_type,
+                query, key, value, output, kv_cache, kv_cache_cpu, layer, attn_type,
                 self.layer_name)
             return output.view(-1, hidden_size)
         else:
@@ -272,30 +279,39 @@ direct_register_custom_op(
     dispatch_key=current_platform.dispatch_key,
 )
 
-
 def unified_attention_with_output(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
     output: torch.Tensor,
     kv_cache: torch.Tensor,
+    kv_cache_cpu: torch.Tensor,
+    layer: int,
     attn_type: str,
     layer_name: str,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     attn_metadata = forward_context.dynamic_forward_context
+    
+    if isinstance(attn_metadata, list):
+        attn_metadata = attn_metadata[layer]
+        
+
+    # verification 
+    block_table = attn_metadata.block_tables
+
     self = forward_context.static_forward_context[layer_name]
-    self.impl.forward(query,
+    self.impl.forward(query, 
                       key,
                       value,
                       kv_cache,
+                      kv_cache_cpu,
+                      layer,
                       attn_metadata,
                       self._k_scale,
                       self._v_scale,
                       attn_type=attn_type,
                       output=output)
-
-
 def unified_attention_with_output_fake(
     query: torch.Tensor,
     key: torch.Tensor,
