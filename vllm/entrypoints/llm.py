@@ -1238,7 +1238,9 @@ class LLM:
         outputs: List[Union[RequestOutput, PoolingRequestOutput]] = []
         total_in_toks = 0
         total_out_toks = 0
+        step_count = 0
         while self.llm_engine.has_unfinished_requests():
+            step_count += 1
             step_outputs = self.llm_engine.step()
             for output in step_outputs:
                 if output.finished:
