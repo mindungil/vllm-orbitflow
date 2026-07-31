@@ -58,6 +58,13 @@ class OrbitFlowStagingBlockManager:
     def num_free_blocks(self) -> int:
         return min(map(len, self._free_ids))
 
+    def get_assignment_count(self, request_id: str) -> int:
+        return sum(
+            len(block_ids)
+            for (owner, _), block_ids in self._assignments.items()
+            if owner == request_id
+        )
+
     def assign(
         self, request_id: str, num_blocks: int, bank: int = 0
     ) -> StagingAssignment:

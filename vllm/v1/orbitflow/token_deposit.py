@@ -111,7 +111,15 @@ class OrbitFlowTokenDeposit:
                 continue
             interval_s = self._interval_s[request_id]
             last_release_s = self._last_release_s[request_id]
-            available = math.floor(max(0.0, now_s - last_release_s) / interval_s + 1e-9)
+            # Pace tokens only while generation is active. OrbitFlow's
+            # DelaySimulator releases the remaining deposit as one final
+            # FIFO-ordered burst once generation completes.
+            if request_id in self._request_finished:
+                available = self._queued_tokens[request_id]
+            else:
+                available = math.floor(
+                    max(0.0, now_s - last_release_s) / interval_s + 1e-9
+                )
 
             while queue:
                 pending = queue[0]

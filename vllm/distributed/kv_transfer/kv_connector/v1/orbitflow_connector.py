@@ -109,6 +109,8 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
                 if placement is not None
                 else {},
                 self._connector_metadata.migration_deposit_layers or {},
+                self._connector_metadata.pause_deposit_generations or {},
+                self._connector_metadata.resume_generations or {},
                 self._connector_metadata.request_valid_prefix_blocks or {},
                 self._connector_metadata.request_dirty_block_ranges or {},
             )
@@ -155,8 +157,11 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
             h2d_bytes=profile.h2d_bytes,
             d2h_ms=profile.d2h_ms,
             d2h_bytes=profile.d2h_bytes,
-            completed_deposit_request_ids=(
-                self._layer_store.take_completed_deposit_request_ids()
+            completed_deposit_transactions=(
+                self._layer_store.take_completed_deposit_transactions()
+            ),
+            executed_resume_transactions=(
+                self._layer_store.take_executed_resume_transactions()
             ),
             executed_request_ids=(self._layer_store.take_executed_request_ids()),
         )
@@ -191,13 +196,41 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.prepare_requests(list(requests), step)
 
-    def take_ready_orbitflow_migrations(self):
+    def take_ready_orbitflow_migrations(self, available_blocks=None):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.take_ready_migrations()
+        return self.connector_scheduler.take_ready_migrations(available_blocks)
 
     def update_orbitflow_migrated_block_ids(self, request_block_ids):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_migrated_block_ids(request_block_ids)
+
+    def is_orbitflow_pause_detach(self, request_id):
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.is_pause_detach(request_id)
+
+    def mark_orbitflow_pause_detached(self, request_ids):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.mark_pause_detached(request_ids)
+
+    def take_orbitflow_resume_requests(self):
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_resume_requests()
+
+    def mark_orbitflow_resume_allocated(self, allocated_blocks):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.mark_resume_allocated(allocated_blocks)
+
+    def rollback_orbitflow_resume_allocation(self, request_id, reason):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.rollback_resume_allocation(request_id, reason)
+
+    def cancel_orbitflow_resume_allocation(self, request_id, reason):
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.cancel_resume_allocation(request_id, reason)
+
+    def take_completed_orbitflow_resumes(self):
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_completed_resumes()
 
     def sync_orbitflow_block_ids(self, request_block_ids):
         assert self.connector_scheduler is not None

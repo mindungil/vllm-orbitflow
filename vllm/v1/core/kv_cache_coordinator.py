@@ -626,6 +626,15 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
         self._request_resident_layers.pop(request_id, None)
         return blocks
 
+    def get_orbitflow_allocation_counts(self, request_id: str) -> tuple[int, int]:
+        resident_layers = self._resident_layers(request_id)
+        resident = sum(
+            len(manager.req_to_blocks.get(request_id, ()))
+            for gid, manager in enumerate(self.single_type_managers)
+            if gid in resident_layers
+        )
+        return resident, self.staging.get_assignment_count(request_id)
+
 
 class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     """

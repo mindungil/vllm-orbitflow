@@ -16,6 +16,7 @@ from vllm.v1.orbitflow.types import (
     RequestPlacement,
     RequestProfile,
 )
+from vllm.v1.request import RequestStatus
 
 logger = init_logger(__name__)
 
@@ -29,6 +30,11 @@ class OrbitFlowConnectorScheduler:
         kv_cache_config: KVCacheConfig,
     ):
         extra_config = get_orbitflow_extra_config(vllm_config)
+        self._planning_policy = str(extra_config.get("planning_policy", "orbitflow"))
+        self._max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self._tensor_parallel_size = (
+            vllm_config.parallel_config.tensor_parallel_size
+        )
         self._kv_cache_config = kv_cache_config
         self._requests = {}
         self._default_tbt_slo_ms = float(extra_config.get("tbt_slo_ms", 100.0))
@@ -86,6 +92,15 @@ class OrbitFlowConnectorScheduler:
             str, tuple[tuple[int, ...], tuple[int, ...]]
         ] = {}
         self._migration_cooldown: set[str] = set()
+        self._held_request_ids: set[str] = set()
+        self._pause_depositing_request_ids: set[str] = set()
+        self._cpu_paused_request_ids: set[str] = set()
+        self._resume_requested_request_ids: set[str] = set()
+        self._resume_allocating_request_ids: set[str] = set()
+        self._completed_resume_request_ids: set[str] = set()
+        self._pause_after_migration_request_ids: set[str] = set()
+        self._pause_generation: dict[str, int] = {}
+        self._pause_num_computed_tokens: dict[str, int] = {}
         self._token_deposit_counts: dict[str, int] = {}
         self._profile_alpha = float(extra_config.get("profile_ewma_alpha", 0.2))
         if not 0 < self._profile_alpha <= 1:
@@ -128,6 +143,11 @@ class OrbitFlowConnectorScheduler:
                 ),
                 async_planning=bool(extra_config.get("async_planning", True)),
                 planner_trace_path=extra_config.get("planner_trace_path"),
+                planning_policy=self._planning_policy,
+                fixed_prefetch_distance=int(
+                    extra_config.get("fixed_prefetch_distance", 1)
+                ),
+                enable_pause_resume=bool(extra_config.get("enable_pause_resume", True)),
             )
         )
 
@@ -151,31 +171,70 @@ class OrbitFlowConnectorScheduler:
         self._step += 1
 
         active_ids = set(scheduler_output.num_scheduled_tokens)
-        active_deposits = self._migration_deposit_layers(active_ids)
+        if scheduler_output.finished_req_ids and not self._request_block_ids:
+            # Persist completed evidence before TP worker teardown.  Some
+            # multiprocess shutdowns can terminate EngineCore before the
+            # connector close hook runs.  This remains a checkpoint rather
+            # than a final close so later dynamic-arrival waves can append.
+            self._controller.checkpoint_trace()
+        # A pause deposit is driven by another runnable request's forward pass:
+        # the victim itself must not execute another token merely to copy its
+        # resident KV to CPU. Include it in connector metadata until every TP
+        # rank has acknowledged the D2H transaction.
+        deposit_ids = set(self._migration_deposit_layers())
+        metadata_ids = active_ids | deposit_ids
+        active_deposits = self._migration_deposit_layers(metadata_ids)
+        worker_requests = [
+            request
+            for request in placement.requests
+            if request.request_id in metadata_ids
+        ]
+        placement_ids = {request.request_id for request in worker_requests}
+        for req_id in sorted(deposit_ids - placement_ids):
+            worker_requests.append(
+                RequestPlacement(
+                    request_id=req_id,
+                    gpu_layers=self._locked_gpu_layers.get(req_id, ()),
+                    predicted_tbt_ms=0.0,
+                    gpu_bytes=0,
+                    violates_slo=False,
+                    prefetch_distance=self._default_prefetch_distance,
+                )
+            )
         active_placement = BatchPlacement(
             epoch=placement.epoch,
             created_at_step=placement.created_at_step,
             expires_at_step=placement.expires_at_step,
             reason=placement.reason,
-            requests=tuple(
-                request
-                for request in placement.requests
-                if request.request_id in active_ids
-            ),
+            requests=tuple(worker_requests),
             paused_request_ids=placement.paused_request_ids,
+            admission_deferred_request_ids=(placement.admission_deferred_request_ids),
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
         return OrbitFlowConnectorMetadata(
             placement=active_placement,
             request_block_ids={
                 req_id: tuple(tuple(group) for group in groups)
                 for req_id, groups in self._request_block_ids.items()
-                if req_id in active_ids
+                if req_id in metadata_ids
             },
             finished_request_ids=set(scheduler_output.finished_req_ids),
             migration_deposit_layers=active_deposits,
+            pause_deposit_generations={
+                req_id: self._pause_generation.get(req_id, 0)
+                for req_id in active_deposits
+            },
+            resume_generations={
+                req_id: self._pause_generation[req_id]
+                for req_id in active_ids
+                if req_id in self._resume_requested_request_ids
+                and req_id in self._pause_generation
+            },
             request_valid_prefix_blocks={
                 req_id: request.num_computed_tokens // self._block_size
-                for req_id in active_ids
+                for req_id in metadata_ids
                 if (request := self._requests.get(req_id)) is not None
             },
             request_dirty_block_ranges={
@@ -189,14 +248,18 @@ class OrbitFlowConnectorScheduler:
                     )
                     // self._block_size,
                 )
-                for req_id, num_scheduled_tokens in (
-                    scheduler_output.num_scheduled_tokens.items()
-                )
+                for req_id, num_scheduled_tokens in {
+                    **{req_id: 0 for req_id in deposit_ids},
+                    **scheduler_output.num_scheduled_tokens,
+                }.items()
                 if (request := self._requests.get(req_id)) is not None
             },
         )
 
     def prepare_requests(self, requests: list, step: int) -> BatchPlacement:
+        all_requests = list(requests)
+        self._ensure_pause_state(len(all_requests))
+        requests = self._planning_requests(all_requests)
         profiles = []
         bytes_per_ms = self._measured_bandwidth_bytes_per_ms or (
             self._transfer_bandwidth * 1_000_000
@@ -233,19 +296,84 @@ class OrbitFlowConnectorScheduler:
             profiles,
             step=step,
             actual_tbt_ms=self._last_actual_tbt_ms,
-            # PAUSE preserves an admitted request's physical KV blocks. Do
-            # not evict such a request from the logical active set in favor
-            # of a waiting request: the latter cannot allocate until the
-            # admitted request makes progress and releases those blocks.
-            protected_request_ids=frozenset(self._request_block_ids),
+            # Only an in-progress D2H/H2D transaction is pinned. Ordinary
+            # admitted decode requests remain eligible paper-style victims.
+            protected_request_ids=frozenset(
+                self._pause_depositing_request_ids | self._resume_requested_request_ids
+            ).intersection(profile.request_id for profile in profiles),
+        )
+        planned_ids = {profile.request_id for profile in profiles}
+        omitted_cpu_paused = tuple(
+            request.request_id
+            for request in all_requests
+            if request.request_id in self._cpu_paused_request_ids
+            and request.request_id not in planned_ids
+        )
+        omitted_waiting = tuple(
+            request.request_id
+            for request in all_requests
+            if request.request_id not in planned_ids
+            and request.request_id not in self._cpu_paused_request_ids
+            and request.request_id not in self._pause_depositing_request_ids
+            and request.status != RequestStatus.RUNNING
+            and not RequestStatus.is_finished(request.status)
+        )
+        placement = BatchPlacement(
+            epoch=placement.epoch,
+            created_at_step=placement.created_at_step,
+            expires_at_step=placement.expires_at_step,
+            reason=placement.reason,
+            requests=placement.requests,
+            paused_request_ids=tuple(
+                dict.fromkeys((*placement.paused_request_ids, *omitted_cpu_paused))
+            ),
+            admission_deferred_request_ids=tuple(
+                dict.fromkeys(
+                    (*placement.admission_deferred_request_ids, *omitted_waiting)
+                )
+            ),
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
         physical = self._enforce_physical_capacity(self._physical_placement(placement))
+        held_request_ids = set(
+            (*physical.paused_request_ids, *physical.admission_deferred_request_ids)
+        )
+        self._held_request_ids = held_request_ids
+        for req_id in physical.paused_request_ids:
+            if (
+                req_id in self._request_block_ids
+                and req_id not in self._pause_depositing_request_ids
+                and req_id not in self._cpu_paused_request_ids
+            ):
+                # Never overwrite an in-flight residence migration. Its D2H
+                # completion and block-table rewrite must become visible on
+                # every TP rank before a full pause snapshots the request.
+                if (
+                    req_id in self._pending_migrations
+                    or req_id in self._ready_migrations
+                    or req_id in self._applying_migrations
+                ):
+                    self._pause_after_migration_request_ids.add(req_id)
+                else:
+                    self._start_pause_deposit(req_id, step)
+
+        selected_ids = {request.request_id for request in physical.requests}
+        self._resume_requested_request_ids = self._cpu_paused_request_ids & selected_ids
         for request in physical.requests:
             req_id = request.request_id
+            if req_id in self._cpu_paused_request_ids:
+                # Resume allocates a fresh full block table in the core. The
+                # worker then force-loads it from the retained CPU backing;
+                # this is not an in-place residence migration.
+                self._locked_gpu_layers[req_id] = request.gpu_layers
+                continue
             current = self._locked_gpu_layers.setdefault(req_id, request.gpu_layers)
             pending = self._pending_migrations.get(req_id)
             if (
-                pending is None
+                req_id not in held_request_ids
+                and pending is None
                 and req_id not in self._ready_migrations
                 and req_id not in self._migration_cooldown
                 and current != request.gpu_layers
@@ -296,6 +424,10 @@ class OrbitFlowConnectorScheduler:
             reason=physical.reason,
             requests=tuple(locked_requests),
             paused_request_ids=physical.paused_request_ids,
+            admission_deferred_request_ids=(physical.admission_deferred_request_ids),
+            solver_backend=physical.solver_backend,
+            solver_status=physical.solver_status,
+            solver_attempts=physical.solver_attempts,
         )
         if self._prepared_placement.epoch != getattr(self, "_last_logged_epoch", 0):
             self._last_logged_epoch = self._prepared_placement.epoch
@@ -326,6 +458,19 @@ class OrbitFlowConnectorScheduler:
                     for request in self._prepared_placement.requests
                 },
             )
+        deferred_changed = physical.admission_deferred_request_ids != getattr(
+            self, "_last_admission_deferred_request_ids", ()
+        )
+        if deferred_changed:
+            self._last_admission_deferred_request_ids = (
+                physical.admission_deferred_request_ids
+            )
+        if physical.admission_deferred_request_ids and deferred_changed:
+            logger.info(
+                "OrbitFlow admission-deferred requests at step %d: %s",
+                step,
+                physical.admission_deferred_request_ids,
+            )
         paused_changed = physical.paused_request_ids != getattr(
             self, "_last_paused_request_ids", ()
         )
@@ -338,6 +483,98 @@ class OrbitFlowConnectorScheduler:
                 physical.paused_request_ids,
             )
         return self._prepared_placement
+
+    def _ensure_pause_state(self, request_count: int = 1) -> None:
+        # Several scheduler unit tests construct this class with ``__new__``
+        # to isolate one transition. Keep the transaction state lazy-safe for
+        # those focused fixtures as well as for old serialized test doubles.
+        if not hasattr(self, "_max_num_seqs"):
+            self._max_num_seqs = max(request_count, 1)
+        if not hasattr(self, "_pause_depositing_request_ids"):
+            self._pause_depositing_request_ids = set()
+        if not hasattr(self, "_cpu_paused_request_ids"):
+            self._cpu_paused_request_ids = set()
+        if not hasattr(self, "_resume_requested_request_ids"):
+            self._resume_requested_request_ids = set()
+        if not hasattr(self, "_resume_allocating_request_ids"):
+            self._resume_allocating_request_ids = set()
+        if not hasattr(self, "_completed_resume_request_ids"):
+            self._completed_resume_request_ids = set()
+        if not hasattr(self, "_pause_generation"):
+            self._pause_generation = {}
+        if not hasattr(self, "_pause_num_computed_tokens"):
+            self._pause_num_computed_tokens = {}
+        if not hasattr(self, "_pause_after_migration_request_ids"):
+            self._pause_after_migration_request_ids = set()
+        if not hasattr(self, "_resume_allocating_request_ids"):
+            self._resume_allocating_request_ids = set()
+
+    def _start_pause_deposit(self, req_id: str, step: int) -> None:
+        current = self._locked_gpu_layers.get(req_id, ())
+        if not current or req_id in self._pause_depositing_request_ids:
+            return
+        self._pending_migrations[req_id] = ()
+        self._pause_depositing_request_ids.add(req_id)
+        self._pause_after_migration_request_ids.discard(req_id)
+        generation = self._pause_generation.get(req_id, 0) + 1
+        self._pause_generation[req_id] = generation
+        tracked = self._requests.get(req_id)
+        num_computed_tokens = int(getattr(tracked, "num_computed_tokens", 0))
+        self._pause_num_computed_tokens[req_id] = num_computed_tokens
+        groups = self._request_block_ids.get(req_id, ())
+        expected_d2h_bytes = getattr(self, "_page_size_bytes", 0) * sum(
+            len(groups[layer]) for layer in current if layer < len(groups)
+        )
+        self._controller.record_runtime_event(
+            "pause_requested",
+            request_id=req_id,
+            generation=generation,
+            step=step,
+            num_computed_tokens=num_computed_tokens,
+            resident_layers=list(current),
+            expected_d2h_bytes=expected_d2h_bytes,
+        )
+        logger.info(
+            "OrbitFlow starting full pause deposit for %s: %s -> CPU",
+            req_id,
+            current,
+        )
+
+    def _planning_requests(self, requests: list) -> list:
+        """Bound the MILP to requests that can occupy this V1 batch.
+
+        Running requests keep their scheduler order. CPU-paused requests get
+        resume priority over new arrivals, and waiting requests fill only
+        physically available sequence slots. Requests in a pause D2H
+        transaction still consume a slot until their GPU blocks are detached.
+        """
+        by_id = {request.request_id: request for request in requests}
+        physical_ids = [
+            request.request_id
+            for request in requests
+            if request.request_id in self._request_block_ids
+        ]
+        active = [
+            by_id[req_id]
+            for req_id in physical_ids
+            if req_id not in self._pause_depositing_request_ids
+        ]
+        slots = max(self._max_num_seqs - len(physical_ids), 0)
+        resumable = [
+            request
+            for request in requests
+            if request.request_id in self._cpu_paused_request_ids
+        ]
+        waiting = [
+            request
+            for request in requests
+            if request.request_id not in self._cpu_paused_request_ids
+            and request.request_id not in self._request_block_ids
+            and request.request_id not in self._pause_depositing_request_ids
+            and request.status != RequestStatus.RUNNING
+            and not RequestStatus.is_finished(request.status)
+        ]
+        return [*active, *resumable[:slots], *waiting[: max(slots - len(resumable), 0)]]
 
     def _migration_has_decode_budget(self, request) -> bool:
         output_tokens = getattr(request, "num_output_tokens", 0)
@@ -361,10 +598,146 @@ class OrbitFlowConnectorScheduler:
         metadata = connector_output.kv_connector_worker_meta
         if isinstance(metadata, OrbitFlowWorkerMetadata):
             self._update_profile(metadata)
-            for req_id in metadata.completed_deposit_request_ids:
+            for req_id, generation in metadata.completed_deposit_transactions:
+                if (
+                    req_id in self._pause_depositing_request_ids
+                    and generation != self._pause_generation.get(req_id)
+                ):
+                    logger.warning(
+                        "Ignoring stale OrbitFlow pause completion for %s "
+                        "generation %d (current %s)",
+                        req_id,
+                        generation,
+                        self._pause_generation.get(req_id),
+                    )
+                    continue
                 self._mark_migration_ready(req_id)
             self._migration_cooldown.difference_update(metadata.executed_request_ids)
+            completed_resumes = {
+                req_id
+                for req_id, generation in metadata.executed_resume_transactions
+                if req_id in self._resume_requested_request_ids
+                and generation == self._pause_generation.get(req_id)
+            }
+            self._resume_requested_request_ids.difference_update(completed_resumes)
+            self._completed_resume_request_ids.update(completed_resumes)
+            for req_id in completed_resumes:
+                self._controller.record_runtime_event(
+                    "resumed",
+                    request_id=req_id,
+                    generation=self._pause_generation.get(req_id, 0),
+                    resume_start_num_computed_tokens=(
+                        self._pause_num_computed_tokens.get(req_id, 0)
+                    ),
+                    num_computed_tokens=int(
+                        getattr(self._requests.get(req_id), "num_computed_tokens", 0)
+                    ),
+                )
             self._release_ready_promotions()
+
+    def is_pause_detach(self, request_id: str) -> bool:
+        return request_id in self._pause_depositing_request_ids
+
+    def mark_pause_detached(
+        self, freed_blocks: dict[str, tuple[int, int]]
+    ) -> None:
+        for req_id, (resident_blocks, staging_blocks) in freed_blocks.items():
+            if req_id not in self._pause_depositing_request_ids:
+                continue
+            self._pause_depositing_request_ids.remove(req_id)
+            self._cpu_paused_request_ids.add(req_id)
+            self._request_block_ids.pop(req_id, None)
+            self._locked_gpu_layers[req_id] = ()
+            self._applying_migrations.pop(req_id, None)
+            self._migration_cooldown.discard(req_id)
+            self._controller.record_runtime_event(
+                "blocks_freed",
+                request_id=req_id,
+                generation=self._pause_generation.get(req_id, 0),
+                num_computed_tokens=self._pause_num_computed_tokens.get(req_id, 0),
+                gpu_blocks_freed=resident_blocks,
+                staging_assignments_released=staging_blocks,
+            )
+
+    def take_resume_requests(self) -> tuple[str, ...]:
+        ready = self._cpu_paused_request_ids & self._resume_requested_request_ids
+        self._cpu_paused_request_ids.difference_update(ready)
+        self._resume_allocating_request_ids.update(ready)
+        ordered = tuple(sorted(ready))
+        for req_id in ordered:
+            self._controller.record_runtime_event(
+                "restore_requested",
+                request_id=req_id,
+                generation=self._pause_generation.get(req_id, 0),
+                num_computed_tokens=self._pause_num_computed_tokens.get(req_id, 0),
+                resident_layers=list(self._locked_gpu_layers.get(req_id, ())),
+            )
+        return ordered
+
+    def mark_resume_allocated(
+        self, allocations: dict[str, tuple[int, int, int]]
+    ) -> None:
+        """Commit CPU-paused -> restoring only after KV allocation succeeds."""
+        for req_id, (_, _, num_computed_tokens) in allocations.items():
+            if req_id not in self._resume_allocating_request_ids:
+                continue
+            paused_tokens = self._pause_num_computed_tokens.get(req_id, 0)
+            if num_computed_tokens != paused_tokens:
+                raise RuntimeError(
+                    "OrbitFlow resume changed num_computed_tokens before restore: "
+                    f"request={req_id}, paused={paused_tokens}, "
+                    f"restore={num_computed_tokens}"
+                )
+        for req_id, (
+            resident_blocks,
+            staging_blocks,
+            num_computed_tokens,
+        ) in allocations.items():
+            if req_id not in self._resume_allocating_request_ids:
+                continue
+            paused_tokens = self._pause_num_computed_tokens.get(req_id, 0)
+            self._resume_allocating_request_ids.remove(req_id)
+            self._controller.record_runtime_event(
+                "restore_allocated",
+                request_id=req_id,
+                generation=self._pause_generation.get(req_id, 0),
+                num_computed_tokens=num_computed_tokens,
+                pause_num_computed_tokens=paused_tokens,
+                gpu_blocks_allocated=resident_blocks,
+                staging_assignments_allocated=staging_blocks,
+            )
+
+    def rollback_resume_allocation(self, request_id: str, reason: str) -> None:
+        """Fail closed without losing the detached KV or computed-token state."""
+        if request_id not in self._resume_allocating_request_ids:
+            return
+        self._resume_allocating_request_ids.remove(request_id)
+        self._cpu_paused_request_ids.add(request_id)
+        self._controller.record_runtime_event(
+            "restore_allocation_failed",
+            request_id=request_id,
+            generation=self._pause_generation.get(request_id, 0),
+            num_computed_tokens=self._pause_num_computed_tokens.get(request_id, 0),
+            reason=reason,
+        )
+
+    def cancel_resume_allocation(self, request_id: str, reason: str) -> None:
+        """Drop a stale core resume without creating a phantom retry."""
+        self._resume_allocating_request_ids.discard(request_id)
+        self._cpu_paused_request_ids.discard(request_id)
+        self._resume_requested_request_ids.discard(request_id)
+        self._controller.record_runtime_event(
+            "restore_cancelled",
+            request_id=request_id,
+            generation=self._pause_generation.get(request_id, 0),
+            num_computed_tokens=self._pause_num_computed_tokens.get(request_id, 0),
+            reason=reason,
+        )
+
+    def take_completed_resumes(self) -> set[str]:
+        completed = set(self._completed_resume_request_ids)
+        self._completed_resume_request_ids.clear()
+        return completed
 
     def _release_ready_promotions(self) -> None:
         has_pending_demotion = any(
@@ -373,9 +746,41 @@ class OrbitFlowConnectorScheduler:
         )
         if has_pending_demotion:
             return
+        held = getattr(self, "_held_request_ids", set())
+        capacity = getattr(self, "_resident_capacity_blocks", None)
+        available = (
+            None
+            if capacity is None
+            else max(capacity - self._resident_blocks_in_use(), 0)
+        )
         promotion_ids = tuple(self._pending_migrations)
         for req_id in promotion_ids:
+            if req_id in held:
+                continue
+            required = 0
+            if available is not None:
+                required = self._promotion_blocks_required(req_id)
+                if required > available:
+                    continue
             self._mark_migration_ready(req_id)
+            if available is not None:
+                available -= required
+
+    def _resident_blocks_in_use(self) -> int:
+        total = 0
+        for req_id, groups in self._request_block_ids.items():
+            for layer in self._locked_gpu_layers.get(req_id, ()):
+                if layer < len(groups):
+                    total += len(groups[layer])
+        return total
+
+    def _promotion_blocks_required(self, request_id: str) -> int:
+        target = self._pending_migrations.get(request_id, ())
+        current = set(self._locked_gpu_layers.get(request_id, ()))
+        groups = self._request_block_ids.get(request_id, ())
+        return sum(
+            len(groups[layer]) for layer in set(target) - current if layer < len(groups)
+        )
 
     def _mark_migration_ready(self, request_id: str) -> None:
         target = self._pending_migrations.pop(request_id, None)
@@ -383,6 +788,31 @@ class OrbitFlowConnectorScheduler:
             return
         current = self._locked_gpu_layers.get(request_id, ())
         self._ready_migrations[request_id] = (current, target)
+        if (
+            request_id in getattr(self, "_pause_depositing_request_ids", set())
+            and not target
+        ):
+            self._controller.record_runtime_event(
+                "deposit_complete",
+                request_id=request_id,
+                generation=getattr(self, "_pause_generation", {}).get(request_id, 0),
+                num_computed_tokens=getattr(self, "_pause_num_computed_tokens", {}).get(
+                    request_id, 0
+                ),
+                resident_layers=list(current),
+                expected_d2h_bytes=(
+                    getattr(self, "_page_size_bytes", 0)
+                    * sum(
+                        len(groups[layer])
+                        for layer in current
+                        if layer < len(groups)
+                    )
+                    if (groups := self._request_block_ids.get(request_id, ()))
+                    else 0
+                ),
+                tp_world_size=getattr(self, "_tensor_parallel_size", 1),
+                tp_ack_count=getattr(self, "_tensor_parallel_size", 1),
+            )
         logger.info(
             "OrbitFlow deposit complete for %s: %s -> %s",
             request_id,
@@ -416,11 +846,72 @@ class OrbitFlowConnectorScheduler:
 
     def take_ready_migrations(
         self,
+        available_blocks: int | None = None,
     ) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
-        ready = self._ready_migrations
-        self._ready_migrations = {}
-        self._applying_migrations = ready
-        return ready
+        if available_blocks is None:
+            ready = self._ready_migrations
+            self._ready_migrations = {}
+            self._applying_migrations = ready
+            return ready
+
+        # The scheduler-side resident-capacity model intentionally excludes
+        # allocator details such as cached-but-evictable blocks. Revalidate
+        # against the V1 block pool immediately before migration. The
+        # coordinator releases every selected demotion before allocating any
+        # selected promotion, so demotion capacity can be counted atomically.
+        selected = {}
+        remaining = {}
+        for req_id, migration in self._ready_migrations.items():
+            current, target = migration
+            freed = self._migration_blocks_freed(req_id, current, target)
+            required = self._migration_blocks_required(req_id, current, target)
+            if required <= freed:
+                selected[req_id] = migration
+                available_blocks += freed - required
+            else:
+                remaining[req_id] = migration
+        for req_id, migration in remaining.items():
+            current, target = migration
+            freed = self._migration_blocks_freed(req_id, current, target)
+            required = self._migration_blocks_required(req_id, current, target)
+            net_required = required - freed
+            if net_required <= available_blocks:
+                selected[req_id] = migration
+                available_blocks -= net_required
+
+        self._ready_migrations = {
+            req_id: migration
+            for req_id, migration in remaining.items()
+            if req_id not in selected
+        }
+        self._applying_migrations = selected
+        return selected
+
+    def _migration_blocks_required(
+        self,
+        request_id: str,
+        current: tuple[int, ...],
+        target: tuple[int, ...],
+    ) -> int:
+        groups = self._request_block_ids.get(request_id, ())
+        return sum(
+            len(groups[layer])
+            for layer in set(target) - set(current)
+            if layer < len(groups)
+        )
+
+    def _migration_blocks_freed(
+        self,
+        request_id: str,
+        current: tuple[int, ...],
+        target: tuple[int, ...],
+    ) -> int:
+        groups = self._request_block_ids.get(request_id, ())
+        return sum(
+            len(groups[layer])
+            for layer in set(current) - set(target)
+            if layer < len(groups)
+        )
 
     def update_migrated_block_ids(
         self, request_block_ids: dict[str, tuple[list[int], ...]]
@@ -432,6 +923,8 @@ class OrbitFlowConnectorScheduler:
         for req_id, (_, target) in applying.items():
             self._locked_gpu_layers[req_id] = target
             self._migration_cooldown.add(req_id)
+            if req_id in getattr(self, "_pause_after_migration_request_ids", set()):
+                self._start_pause_deposit(req_id, self._step)
         placement = getattr(self, "_prepared_placement", None)
         if placement is not None and applying:
             self._prepared_placement = BatchPlacement(
@@ -454,6 +947,12 @@ class OrbitFlowConnectorScheduler:
                     for request in placement.requests
                 ),
                 paused_request_ids=placement.paused_request_ids,
+                admission_deferred_request_ids=(
+                    placement.admission_deferred_request_ids
+                ),
+                solver_backend=placement.solver_backend,
+                solver_status=placement.solver_status,
+                solver_attempts=placement.solver_attempts,
             )
         self._applying_migrations = {}
 
@@ -516,6 +1015,10 @@ class OrbitFlowConnectorScheduler:
             reason=placement.reason,
             requests=tuple(requests),
             paused_request_ids=placement.paused_request_ids,
+            admission_deferred_request_ids=(placement.admission_deferred_request_ids),
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
         logger.info(
             "OrbitFlow admitted late request %s with initial residence %s",
@@ -527,7 +1030,8 @@ class OrbitFlowConnectorScheduler:
         resident_used = 0
         staging_used = [0] * self._num_staging_banks
         paused = list(placement.paused_request_ids)
-        already_paused = set(paused)
+        deferred = list(placement.admission_deferred_request_ids)
+        already_paused = set((*paused, *deferred))
         for request in placement.requests:
             tracked = self._requests.get(request.request_id)
             if tracked is None:
@@ -550,7 +1054,12 @@ class OrbitFlowConnectorScheduler:
                 raise MemoryError(
                     f"request {request.request_id} cannot fit OrbitFlow's "
                     "resident/staging partition; increase GPU memory or "
-                    "num_staging_blocks"
+                    "num_staging_blocks "
+                    f"(request_blocks={num_blocks}, "
+                    f"resident_layers={request.num_gpu_layers}, "
+                    f"resident_need={resident_need}, "
+                    f"resident_capacity={self._resident_capacity_blocks}, "
+                    f"staging_capacity_by_bank={self._staging_capacity_by_bank})"
                 )
             fits = (
                 resident_used + resident_need <= self._resident_capacity_blocks
@@ -562,7 +1071,10 @@ class OrbitFlowConnectorScheduler:
             )
             if request.request_id in already_paused or not fits:
                 if request.request_id not in already_paused:
-                    paused.append(request.request_id)
+                    if self._planning_policy == "orbitflow":
+                        paused.append(request.request_id)
+                    else:
+                        deferred.append(request.request_id)
                     already_paused.add(request.request_id)
                 continue
             resident_used += resident_need
@@ -575,6 +1087,10 @@ class OrbitFlowConnectorScheduler:
             reason=placement.reason,
             requests=placement.requests,
             paused_request_ids=tuple(paused),
+            admission_deferred_request_ids=tuple(deferred),
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
 
     def _update_request_block_ids(self, scheduler_output) -> None:
@@ -679,6 +1195,10 @@ class OrbitFlowConnectorScheduler:
             reason=placement.reason,
             requests=(*placement.requests, appended),
             paused_request_ids=placement.paused_request_ids,
+            admission_deferred_request_ids=(placement.admission_deferred_request_ids),
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
 
     def request_finished(self, request_id: str) -> None:
@@ -689,3 +1209,11 @@ class OrbitFlowConnectorScheduler:
         self._ready_migrations.pop(request_id, None)
         self._applying_migrations.pop(request_id, None)
         self._migration_cooldown.discard(request_id)
+        self._pause_depositing_request_ids.discard(request_id)
+        self._cpu_paused_request_ids.discard(request_id)
+        self._resume_requested_request_ids.discard(request_id)
+        self._resume_allocating_request_ids.discard(request_id)
+        self._completed_resume_request_ids.discard(request_id)
+        self._pause_after_migration_request_ids.discard(request_id)
+        self._pause_generation.pop(request_id, None)
+        self._pause_num_computed_tokens.pop(request_id, None)

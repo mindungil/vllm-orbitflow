@@ -611,13 +611,29 @@ class KVCacheManager:
             raise RuntimeError("OrbitFlow migration is not enabled")
         migrate(request_id, resident_layers)
 
-    def migrate_orbitflow_requests(
-        self, targets: dict[str, frozenset[int]]
-    ) -> None:
+    def migrate_orbitflow_requests(self, targets: dict[str, frozenset[int]]) -> None:
         migrate = getattr(self.coordinator, "migrate_requests", None)
         if migrate is None:
             raise RuntimeError("OrbitFlow migration is not enabled")
         migrate(targets)
+
+    def detach_orbitflow_request(self, request_id: str) -> tuple[int, int]:
+        """Release all GPU/staging KV while preserving the Request state."""
+        resident_count, staging_count = (
+            self.coordinator.get_orbitflow_allocation_counts(request_id)
+        )
+        blocks = self.coordinator.pop_blocks_for_free(request_id)
+        if len(blocks) != resident_count:
+            raise RuntimeError(
+                "OrbitFlow detach resident accounting mismatch: "
+                f"request={request_id}, counted={resident_count}, "
+                f"detached={len(blocks)}"
+            )
+        self.block_pool.free_blocks(reversed(blocks))
+        return resident_count, staging_count
+
+    def get_orbitflow_allocation_counts(self, request_id: str) -> tuple[int, int]:
+        return self.coordinator.get_orbitflow_allocation_counts(request_id)
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""

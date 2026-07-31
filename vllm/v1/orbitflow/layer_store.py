@@ -55,8 +55,10 @@ class OrbitFlowLayerStore:
         self._active_request_ids: tuple[str, ...] = ()
         self._resident_layers: dict[str, frozenset[int]] = {}
         self._deposit_layers: dict[str, frozenset[int]] = {}
-        self._completed_deposit_request_ids: set[str] = set()
+        self._completed_deposit_transactions: set[tuple[str, int]] = set()
         self._executed_request_ids: set[str] = set()
+        self._active_resume_generations: dict[str, int] = {}
+        self._deposit_generations: dict[str, int] = {}
         self._force_load_layers: dict[str, frozenset[int]] = {}
         self._valid_prefix_blocks: dict[str, int] = {}
         self._dirty_block_ranges: dict[str, tuple[int, int]] = {}
@@ -88,6 +90,8 @@ class OrbitFlowLayerStore:
         finished_request_ids: set[str],
         resident_layers: dict[str, frozenset[int]],
         migration_deposit_layers: dict[str, tuple[int, ...]],
+        pause_deposit_generations: dict[str, int] | None = None,
+        resume_generations: dict[str, int] | None = None,
         request_valid_prefix_blocks: dict[str, int] | None = None,
         request_dirty_block_ranges: dict[str, tuple[int, int]] | None = None,
     ) -> None:
@@ -115,6 +119,8 @@ class OrbitFlowLayerStore:
             req_id: frozenset(layers)
             for req_id, layers in migration_deposit_layers.items()
         }
+        self._deposit_generations = dict(pause_deposit_generations or {})
+        self._active_resume_generations = dict(resume_generations or {})
         self._valid_prefix_blocks = request_valid_prefix_blocks or {}
         self._dirty_block_ranges = request_dirty_block_ranges or {}
         for req_id, groups in request_blocks.items():
@@ -423,7 +429,10 @@ class OrbitFlowLayerStore:
     def wait_for_pending_saves(self) -> None:
         if self._stream is not None:
             self._stream.synchronize()
-        self._completed_deposit_request_ids.update(self._deposit_layers)
+        self._completed_deposit_transactions.update(
+            (req_id, self._deposit_generations.get(req_id, 0))
+            for req_id in self._deposit_layers
+        )
         for req_id, layer_idx in self._completed_force_loads:
             if layer_idx in self._resident_layers.get(req_id, ()):
                 self._drop_backing(req_id, layer_idx)
@@ -460,10 +469,19 @@ class OrbitFlowLayerStore:
                         f"logical_block={logical_idx}, gpu_block={gpu_id}"
                     )
 
-    def take_completed_deposit_request_ids(self) -> tuple[str, ...]:
-        completed = tuple(sorted(self._completed_deposit_request_ids))
-        self._completed_deposit_request_ids.clear()
+    def take_completed_deposit_transactions(self) -> tuple[tuple[str, int], ...]:
+        completed = tuple(sorted(self._completed_deposit_transactions))
+        self._completed_deposit_transactions.clear()
         return completed
+
+    def take_executed_resume_transactions(self) -> tuple[tuple[str, int], ...]:
+        return tuple(
+            sorted(
+                (req_id, self._active_resume_generations[req_id])
+                for req_id in self._executed_request_ids
+                if req_id in self._active_resume_generations
+            )
+        )
 
     def take_executed_request_ids(self) -> tuple[str, ...]:
         executed = tuple(sorted(self._executed_request_ids))

@@ -16,6 +16,8 @@ class OrbitFlowConnectorMetadata(KVConnectorMetadata):
     request_block_ids: dict[str, tuple[tuple[int, ...], ...]] | None = None
     finished_request_ids: set[str] | None = None
     migration_deposit_layers: dict[str, tuple[int, ...]] | None = None
+    pause_deposit_generations: dict[str, int] | None = None
+    resume_generations: dict[str, int] | None = None
     request_valid_prefix_blocks: dict[str, int] | None = None
     request_dirty_block_ranges: dict[str, tuple[int, int]] | None = None
 
@@ -28,8 +30,9 @@ class OrbitFlowWorkerMetadata(KVConnectorWorkerMetadata):
     h2d_bytes: int = 0
     d2h_ms: float = 0.0
     d2h_bytes: int = 0
-    completed_deposit_request_ids: tuple[str, ...] = ()
+    completed_deposit_transactions: tuple[tuple[str, int], ...] = ()
     executed_request_ids: tuple[str, ...] = ()
+    executed_resume_transactions: tuple[tuple[str, int], ...] = ()
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
@@ -42,16 +45,22 @@ class OrbitFlowWorkerMetadata(KVConnectorWorkerMetadata):
             h2d_bytes=max(self.h2d_bytes, other.h2d_bytes),
             d2h_ms=max(self.d2h_ms, other.d2h_ms),
             d2h_bytes=max(self.d2h_bytes, other.d2h_bytes),
-            completed_deposit_request_ids=tuple(
+            completed_deposit_transactions=tuple(
                 sorted(
-                    set(self.completed_deposit_request_ids)
-                    & set(other.completed_deposit_request_ids)
+                    set(self.completed_deposit_transactions)
+                    & set(other.completed_deposit_transactions)
                 )
             ),
             executed_request_ids=tuple(
                 sorted(
                     set(self.executed_request_ids)
                     & set(other.executed_request_ids)
+                )
+            ),
+            executed_resume_transactions=tuple(
+                sorted(
+                    set(self.executed_resume_transactions)
+                    & set(other.executed_resume_transactions)
                 )
             ),
         )

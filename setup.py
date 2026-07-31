@@ -1245,6 +1245,10 @@ setup(
         # AMD Zen CPU optimizations via zentorch
         "zen": ["zentorch==2.11.0.0"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
+        # Open-source MILP backend for the OrbitFlow V1 placement planner.
+        # The faithful HiGHS backend uses SciPy 1.18's bundled native
+        # multi-objective API to express OrbitFlow's hierarchical objective.
+        "orbitflow": ["scipy>=1.18,<1.19"],
         "tensorizer": ["tensorizer==2.10.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.2"],
         "instanttensor": ["instanttensor >= 0.1.5"],

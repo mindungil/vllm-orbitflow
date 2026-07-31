@@ -27,6 +27,9 @@ class OrbitFlowConfig:
     uniform_prefetch_distance: bool = False
     async_planning: bool = False
     planner_trace_path: str | None = None
+    planning_policy: str = "orbitflow"
+    fixed_prefetch_distance: int = 1
+    enable_pause_resume: bool = True
 
     def __post_init__(self) -> None:
         if self.num_layers <= 0:
@@ -39,14 +42,25 @@ class OrbitFlowConfig:
             raise ValueError("max_slo_violations must be non-negative")
         if self.min_replan_interval_steps <= 0:
             raise ValueError("min_replan_interval_steps must be positive")
-        if self.solver_backend not in {"auto", "gurobi", "search"}:
-            raise ValueError("solver_backend must be auto, gurobi, or search")
+        if self.solver_backend not in {"auto", "gurobi", "highs", "search"}:
+            raise ValueError("solver_backend must be auto, gurobi, highs, or search")
         if self.solver_timeout_ms <= 0:
             raise ValueError("solver_timeout_ms must be positive")
         if self.max_plan_steps <= 0:
             raise ValueError("max_plan_steps must be positive")
         if self.max_prefetch_distance is not None and self.max_prefetch_distance < 0:
             raise ValueError("max_prefetch_distance must be non-negative")
+        if self.planning_policy not in {
+            "orbitflow",
+            "deepspeed",
+            "flexgen",
+            "flexgen_plus",
+            "slo_aware",
+            "dynamic_heuristic",
+        }:
+            raise ValueError(f"unknown planning_policy: {self.planning_policy}")
+        if self.fixed_prefetch_distance < 1:
+            raise ValueError("fixed_prefetch_distance must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +114,10 @@ class BatchPlacement:
     reason: PlacementReason
     requests: tuple[RequestPlacement, ...]
     paused_request_ids: tuple[str, ...] = ()
+    admission_deferred_request_ids: tuple[str, ...] = ()
+    solver_backend: str | None = None
+    solver_status: str | None = None
+    solver_attempts: tuple[tuple[str, str], ...] = ()
 
     @property
     def gpu_bytes(self) -> int:

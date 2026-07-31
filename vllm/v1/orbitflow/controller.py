@@ -3,6 +3,7 @@
 
 import json
 import math
+import os
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -16,6 +17,36 @@ from vllm.v1.orbitflow.types import (
     PlacementReason,
     RequestProfile,
 )
+
+
+def _solver_runtime_versions() -> dict[str, str]:
+    versions: dict[str, str] = {}
+    try:
+        import scipy
+    except ImportError:
+        pass
+    else:
+        versions["scipy"] = scipy.__version__
+        try:
+            from scipy.optimize._highspy import _core as highs_core
+        except ImportError:
+            versions["highs"] = "bundled-with-scipy"
+        else:
+            versions["highs"] = ".".join(
+                str(value)
+                for value in (
+                    highs_core.HIGHS_VERSION_MAJOR,
+                    highs_core.HIGHS_VERSION_MINOR,
+                    highs_core.HIGHS_VERSION_PATCH,
+                )
+            )
+    try:
+        import gurobipy
+    except ImportError:
+        pass
+    else:
+        versions["gurobi"] = ".".join(str(value) for value in gurobipy.gurobi.version())
+    return versions
 
 
 @dataclass(slots=True)
@@ -114,6 +145,9 @@ class OrbitFlowController:
                     uniform_prefetch_distance=(self.config.uniform_prefetch_distance),
                     async_planning=False,
                     planner_trace_path=None,
+                    planning_policy=self.config.planning_policy,
+                    fixed_prefetch_distance=self.config.fixed_prefetch_distance,
+                    enable_pause_resume=self.config.enable_pause_resume,
                 )
             )
 
@@ -147,6 +181,9 @@ class OrbitFlowController:
             reason=reason.name,
             duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000,
             status="ok",
+            solver_backend=placement.solver_backend,
+            solver_status=placement.solver_status,
+            solver_attempts=placement.solver_attempts,
         )
         return placement
 
@@ -176,6 +213,14 @@ class OrbitFlowController:
                 protected_request_ids=protected_request_ids,
             )
             self._commit_inputs(profiles, protected_request_ids)
+            if step + 1 >= self.placement.expires_at_step:
+                self._submit_next(
+                    profiles,
+                    step=step,
+                    reason=PlacementReason.EXPIRED,
+                    available_gpu_bytes=available_gpu_bytes,
+                    protected_request_ids=protected_request_ids,
+                )
             return self.placement
 
         self._consume_pending(
@@ -312,17 +357,28 @@ class OrbitFlowController:
             for request in self.placement.requests
             if request.request_id in current_ids
         )
-        paused = tuple(
+        held = tuple(
             dict.fromkeys(
                 request_id
-                for request_id in (
-                    *self.placement.paused_request_ids,
-                    *sorted(current_ids - planned_ids),
-                )
+                for request_id in (*sorted(current_ids - planned_ids),)
                 if request_id in current_ids
             )
         )
-        return replace(self.placement, requests=requests, paused_request_ids=paused)
+        if self.config.planning_policy == "orbitflow":
+            return replace(
+                self.placement,
+                requests=requests,
+                paused_request_ids=tuple(
+                    dict.fromkeys((*self.placement.paused_request_ids, *held))
+                ),
+            )
+        return replace(
+            self.placement,
+            requests=requests,
+            admission_deferred_request_ids=tuple(
+                dict.fromkeys((*self.placement.admission_deferred_request_ids, *held))
+            ),
+        )
 
     @staticmethod
     def _profiles_for_next_step(
@@ -354,7 +410,28 @@ class OrbitFlowController:
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
-        self._flush_trace()
+        self._write_trace(final=True)
+
+    def checkpoint_trace(self) -> None:
+        """Persist a recoverable trace snapshot without stopping planning.
+
+        A multiprocess V1 engine can be terminated while its TP workers are
+        still tearing down, before the scheduler connector's ``close`` hook is
+        reached.  Idle-boundary checkpoints preserve completed planner
+        evidence in that case while still allowing later arrival waves to add
+        events to the same cumulative trace.
+        """
+        # The planner records its solve event inside the future.  Wait for an
+        # outstanding solve so the idle-boundary snapshot cannot omit the
+        # last completed wave's planning evidence.
+        pending = self._pending
+        if pending is not None:
+            pending.future.result()
+        self._write_trace(final=False)
+
+    def record_runtime_event(self, event: str, **values: object) -> None:
+        """Append a pause/migration runtime event to the planner artifact."""
+        self._record_event(event, **values)
 
     def _record_event(self, event: str, **values: object) -> None:
         if self.config.planner_trace_path is None:
@@ -368,7 +445,7 @@ class OrbitFlowController:
         with self._state_lock:
             self._planner_events.append(record)
 
-    def _flush_trace(self) -> None:
+    def _write_trace(self, *, final: bool) -> None:
         trace_path = self.config.planner_trace_path
         if trace_path is None or self._trace_flushed:
             return
@@ -376,12 +453,19 @@ class OrbitFlowController:
             payload = {
                 "schema_version": 1,
                 "async_planning": self.config.async_planning,
+                "planning_policy": self.config.planning_policy,
+                "configured_solver_backend": self.config.solver_backend,
+                "solver_runtime_versions": _solver_runtime_versions(),
+                "enable_pause_resume": self.config.enable_pause_resume,
                 "events": list(self._planner_events),
             }
-            self._trace_flushed = True
+            if final:
+                self._trace_flushed = True
         path = Path(trace_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.replace(temporary, path)
 
     def _replan_reason(
         self,
@@ -407,6 +491,21 @@ class OrbitFlowController:
             available_gpu_bytes != self.config.gpu_capacity_bytes
         ):
             return PlacementReason.CAPACITY_CHANGED
+
+        policy = self.config.planning_policy
+        # Static baseline policy parameters never change at runtime. A batch
+        # membership change still rebuilds per-request placement metadata but
+        # does not select a new policy parameter.
+        if policy in {"deepspeed", "flexgen"}:
+            return None
+        # Paper baselines FlexGen+ and SLO-aware Offloading only reconfigure
+        # when the batch composition changes (handled above).
+        if policy in {"flexgen_plus", "slo_aware"}:
+            return None
+        # Dynamic Heuristic recomputes its capacity-greedy uniform placement
+        # every iteration as the per-request KV sizes grow.
+        if policy == "dynamic_heuristic":
+            return PlacementReason.EXPIRED
 
         if (
             step - self.placement.created_at_step
