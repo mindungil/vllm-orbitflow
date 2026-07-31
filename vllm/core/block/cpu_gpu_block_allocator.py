@@ -3,10 +3,12 @@ from typing import Dict, FrozenSet, List, Optional, Tuple
 from vllm.core.block.interfaces import (Block, BlockAllocator, BlockId,
                                         DeviceAwareBlockAllocator)
 from vllm.core.block.naive_block import NaiveBlock, NaiveBlockAllocator
+from vllm.core.block.distn_block import DistNBlockAllocator
 from vllm.core.block.prefix_caching_block import PrefixCachingBlockAllocator
 from vllm.platforms import current_platform
 from vllm.utils import Device
-
+from vllm.logger import init_logger
+logger = init_logger(__name__)
 
 class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
     """A block allocator that can allocate blocks on both CPU and GPU memory.
@@ -26,6 +28,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         num_gpu_blocks: int,
         num_cpu_blocks: int,
         block_size: int,
+        cache_config = None
     ) -> DeviceAwareBlockAllocator:
         """Creates a CpuGpuBlockAllocator instance with the specified
         configuration.
@@ -87,6 +90,22 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
                 block_size=block_size,
                 block_ids=cpu_block_ids,
             )
+        elif allocator_type == "prefetch":
+            gpu_allocator: BlockAllocator = DistNBlockAllocator(
+                create_block=NaiveBlock,  # type: ignore
+                num_blocks=num_gpu_blocks,
+                block_size=block_size,
+                block_ids=gpu_block_ids,
+                cache_config=cache_config,
+            )
+
+            cpu_allocator: BlockAllocator = DistNBlockAllocator(
+                create_block=NaiveBlock,  # type: ignore
+                num_blocks=num_cpu_blocks,
+                block_size=block_size,
+                block_ids=cpu_block_ids,
+                cache_config=cache_config,
+            )
         else:
             raise ValueError(f"Unknown allocator type {allocator_type=}")
 
@@ -94,6 +113,16 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
             cpu_block_allocator=cpu_allocator,
             gpu_block_allocator=gpu_allocator,
         )
+        
+    def update_by_cache_config(self, cache_config) -> None:
+        
+        self._allocators[Device.GPU].update_by_cache_config(cache_config)
+        self._allocators[Device.CPU].update_by_cache_config(cache_config)
+        
+        # self._block_ids_to_allocator: Dict[int, BlockAllocator] = {}
+        # for _, allocator in self._allocators.items():
+        #     for block_id in allocator.all_block_ids:
+        #         self._block_ids_to_allocator[block_id] = allocator
 
     def __init__(self, cpu_block_allocator: BlockAllocator,
                  gpu_block_allocator: BlockAllocator):
@@ -140,7 +169,21 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
         """
         return self._allocators[device].allocate_mutable_block(
             prev_block, extra_hash=extra_hash)
-
+        
+    # def update_num_blocks(self, num_blocks: int):
+    #     new_blocks = max(self._all_block_indices) 
+    #     msg= f"free blocks before update: {self._free_block_indices}, " \
+    #         f"new_blocks: {new_blocks}, num_blocks: {num_blocks}"
+        
+    #     for i in range(new_blocks, num_blocks):
+    #         self._free_block_indices.append(i)
+    #     msg += f", free blocks after update: {self._free_block_indices}"
+        
+    #     self._all_block_indices = frozenset(range(num_blocks))
+        
+    #     self._refcounter.new_indices(self._all_block_indices)
+    #     extra_factor = 4
+    #     self._block_pool.increase_pool_with_size(num_blocks * extra_factor)
     def allocate_immutable_blocks(
             self,
             prev_block: Optional[Block],
@@ -203,7 +246,7 @@ class CpuGpuBlockAllocator(DeviceAwareBlockAllocator):
             return
         block_id = block.block_id
         assert block_id is not None
-        allocator = self._block_ids_to_allocator[block_id]
+        allocator = self._block_ids_to_allocator[block_id] 
         allocator.free(block)
 
     def fork(self, last_block: Block) -> List[Block]:

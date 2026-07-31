@@ -4,7 +4,8 @@ from typing import Deque, FrozenSet, Iterable, List, Optional, Tuple
 from vllm.core.block.common import (BlockPool, CopyOnWriteTracker, RefCounter,
                                     get_all_blocks_recursively)
 from vllm.core.block.interfaces import Block, BlockAllocator, BlockId, Device
-
+from vllm.logger import init_logger
+logger = init_logger(__name__)
 Refcount = int
 
 
@@ -59,7 +60,46 @@ class NaiveBlockAllocator(BlockAllocator):
             # which means that there is most likely a need to share
             # a block pool between allocators
             self._block_pool = block_pool
-
+    
+    def update_by_cache_config(self, cache_config):
+        num_blocks = cache_config.num_gpu_blocks
+        device = "gpu" if 0 in self._all_block_indices else "cpu" 
+        if device == "gpu": # increase size, starts at 0
+            new_blocks = max(self._all_block_indices) + 1
+            for i in range(new_blocks, num_blocks):
+                self._free_block_indices.append(i)
+        
+            self._all_block_indices = frozenset(range(num_blocks))
+        
+            self._refcounter.new_indices(self._all_block_indices)
+        
+            extra_factor = 4
+            self._block_pool.update_block_pool(
+                action='expand',
+                new_size=num_blocks * extra_factor
+            )
+            
+        elif device == "cpu": # change block_ids only as gpu caches expands 
+            new_offset = num_blocks 
+            self._all_block_indices = frozenset(range(new_offset, new_offset + len(self._all_block_indices)))
+            self._free_block_indices = deque([x + new_offset for x in self._free_block_indices])
+            
+            # update refcounter to align with the offset change 
+            old_refcounts = self._refcounter.get_refcounts()
+            self._refcounter = RefCounter(self._all_block_indices)
+            for old_id, count in old_refcounts.items():
+                new_id = old_id + new_offset 
+                for _ in range(count):  
+                    self._refcounter.incr(new_id)
+            self._cow_tracker = CopyOnWriteTracker(
+                refcounter=self._refcounter.as_readonly())
+            # Update block pool
+            self._block_pool.update_block_pool(
+                action='shift',
+                offset=new_offset
+            )
+        else:
+            raise NotImplementedError(f"Unsupported device: {device}")
     def allocate_immutable_block(self,
                                  prev_block: Optional[Block],
                                  token_ids: List[int],
@@ -129,16 +169,15 @@ class NaiveBlockAllocator(BlockAllocator):
         return block
 
     def _allocate_block_id(self) -> BlockId:
+        
         if not self._free_block_indices:
             raise BlockAllocator.NoFreeBlocksError()
-
         block_id = self._free_block_indices.popleft()
         self._refcounter.incr(block_id)
         return block_id
 
     def _free_block_id(self, block: Block) -> None:
         block_id = block.block_id
-        assert block_id is not None
 
         refcount = self._refcounter.decr(block_id)
         if refcount == 0:
@@ -189,7 +228,6 @@ class NaiveBlockAllocator(BlockAllocator):
 
     def get_num_free_blocks(self) -> int:
         return len(self._free_block_indices)
-
     def get_num_total_blocks(self) -> int:
         return len(self._all_block_indices)
 
@@ -452,3 +490,26 @@ class NaiveBlock(Block):
     @property
     def content_hash(self) -> Optional[int]:
         return None
+    def __repr__(self) -> str:                        # noqa: D401  (simple)
+        """
+        Represent the block with just enough detail for quick inspection.
+
+        - block_id: physical location in the allocator (may be None)
+        - len/size : #tokens currently stored vs. block capacity
+        - full?    : Boolean flag for convenience
+        - prev     : previous block’s `block_id` or None
+        - tokens   : first few token IDs, so large blocks don't spam logs
+        """
+        # Show only a short preview of token IDs
+        preview = self._token_ids[:5]
+        if len(self._token_ids) > 5:
+            preview.append("…")
+
+        return (
+            f"NaiveBlock("
+            f"block_id={self._block_id}, "
+            f"len/size={len(self._token_ids)}/{self._block_size}, "
+            f"full={self.is_full}, "
+            f"prev={getattr(self._prev_block, 'block_id', None)}, "
+            f"tokens={preview})"
+        )
