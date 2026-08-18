@@ -16,7 +16,7 @@ from vllm.v1.orbitflow.types import (
     RequestPlacement,
     RequestProfile,
 )
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -32,11 +32,9 @@ class OrbitFlowConnectorScheduler:
         extra_config = get_orbitflow_extra_config(vllm_config)
         self._planning_policy = str(extra_config.get("planning_policy", "orbitflow"))
         self._max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-        self._tensor_parallel_size = (
-            vllm_config.parallel_config.tensor_parallel_size
-        )
+        self._tensor_parallel_size = vllm_config.parallel_config.tensor_parallel_size
         self._kv_cache_config = kv_cache_config
-        self._requests = {}
+        self._requests: dict[str, Request] = {}
         self._default_tbt_slo_ms = float(extra_config.get("tbt_slo_ms", 100.0))
         self._token_deposit_enabled = bool(
             extra_config.get("enable_token_deposit", False)
@@ -54,14 +52,31 @@ class OrbitFlowConnectorScheduler:
             raise ValueError("transfer_bandwidth_gbps must be positive")
 
         num_layers = len(kv_cache_config.kv_cache_groups)
-        page_sizes = {
+        self._layer_page_size_bytes = tuple(
             group.kv_cache_spec.page_size_bytes
             for group in kv_cache_config.kv_cache_groups
+        )
+        block_sizes = {
+            group.kv_cache_spec.block_size for group in kv_cache_config.kv_cache_groups
         }
-        if len(page_sizes) != 1:
-            raise ValueError("OrbitFlow requires a uniform KV page size")
-        self._page_size_bytes = page_sizes.pop()
-        self._block_size = kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        if len(block_sizes) != 1:
+            raise ValueError("OrbitFlow requires a uniform token block size")
+        self._block_size = block_sizes.pop()
+        packed_strides = {
+            tensor.block_stride
+            for tensor in kv_cache_config.kv_cache_tensors
+            if tensor.block_stride
+        }
+        if len(packed_strides) > 1:
+            raise ValueError(
+                "OrbitFlow KV tensors must share one physical block stride"
+            )
+        # The global block pool allocates one complete physical stride for any
+        # resident layer. Charging that stride is exact for GPU capacity and a
+        # conservative upper bound for a layer transfer.
+        self._page_size_bytes = (
+            packed_strides.pop() if packed_strides else self._layer_page_size_bytes[0]
+        )
         self._num_layers = num_layers
         self._num_staging_banks = kv_cache_config.orbitflow_num_staging_banks
         self._initial_gpu_layers = tuple(
@@ -522,9 +537,7 @@ class OrbitFlowConnectorScheduler:
         num_computed_tokens = int(getattr(tracked, "num_computed_tokens", 0))
         self._pause_num_computed_tokens[req_id] = num_computed_tokens
         groups = self._request_block_ids.get(req_id, ())
-        expected_d2h_bytes = getattr(self, "_page_size_bytes", 0) * sum(
-            len(groups[layer]) for layer in current if layer < len(groups)
-        )
+        expected_d2h_bytes = self._request_layer_bytes(groups, current)
         self._controller.record_runtime_event(
             "pause_requested",
             request_id=req_id,
@@ -638,9 +651,7 @@ class OrbitFlowConnectorScheduler:
     def is_pause_detach(self, request_id: str) -> bool:
         return request_id in self._pause_depositing_request_ids
 
-    def mark_pause_detached(
-        self, freed_blocks: dict[str, tuple[int, int]]
-    ) -> None:
+    def mark_pause_detached(self, freed_blocks: dict[str, tuple[int, int]]) -> None:
         for req_id, (resident_blocks, staging_blocks) in freed_blocks.items():
             if req_id not in self._pause_depositing_request_ids:
                 continue
@@ -746,7 +757,7 @@ class OrbitFlowConnectorScheduler:
         )
         if has_pending_demotion:
             return
-        held = getattr(self, "_held_request_ids", set())
+        held: set[str] = getattr(self, "_held_request_ids", set())
         capacity = getattr(self, "_resident_capacity_blocks", None)
         available = (
             None
@@ -801,12 +812,7 @@ class OrbitFlowConnectorScheduler:
                 ),
                 resident_layers=list(current),
                 expected_d2h_bytes=(
-                    getattr(self, "_page_size_bytes", 0)
-                    * sum(
-                        len(groups[layer])
-                        for layer in current
-                        if layer < len(groups)
-                    )
+                    self._request_layer_bytes(groups, current)
                     if (groups := self._request_block_ids.get(request_id, ()))
                     else 0
                 ),
@@ -843,6 +849,20 @@ class OrbitFlowConnectorScheduler:
             self._last_actual_tbt_ms = (
                 self._measured_layer_ms * self._num_layers + transfer_ms
             )
+
+    def _request_layer_bytes(
+        self,
+        groups: tuple[tuple[int, ...], ...] | list[list[int]],
+        layers: tuple[int, ...],
+    ) -> int:
+        page_sizes = getattr(self, "_layer_page_size_bytes", ())
+        fallback = getattr(self, "_page_size_bytes", 0)
+        return sum(
+            len(groups[layer])
+            * (page_sizes[layer] if layer < len(page_sizes) else fallback)
+            for layer in layers
+            if layer < len(groups)
+        )
 
     def take_ready_migrations(
         self,

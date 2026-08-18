@@ -9,8 +9,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm.v1.core.sched.scheduler import Scheduler as CoreScheduler
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+)
 from vllm.v1.orbitflow import (
     BatchPlacement,
     OrbitFlowBlockAllocator,
@@ -40,6 +47,70 @@ def profile(
         transfer_ms_per_layer=transfer_ms,
         tbt_slo_ms=slo_ms,
     )
+
+
+def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
+    small = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    large = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    stride = small.page_size_bytes + large.page_size_bytes
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=stride * 32,
+                shared_by=["small"],
+                block_stride=stride,
+            ),
+            KVCacheTensor(
+                size=stride * 32,
+                shared_by=["large"],
+                offset=small.page_size_bytes,
+                block_stride=stride,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["small"], small),
+            KVCacheGroupSpec(["large"], large),
+        ],
+        orbitflow_num_staging_blocks=2,
+        orbitflow_num_resident_layers=1,
+        orbitflow_num_staging_banks=2,
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={
+                "async_planning": False,
+                "num_staging_banks": 2,
+                "prefetch_distance": 1,
+            },
+        ),
+    )
+
+    scheduler = OrbitFlowConnectorScheduler(vllm_config, kv_cache_config)
+    try:
+        assert scheduler._layer_page_size_bytes == (
+            small.page_size_bytes,
+            large.page_size_bytes,
+        )
+        assert scheduler._page_size_bytes == stride
+        assert scheduler._request_layer_bytes(((1, 2), (3,)), (0, 1)) == (
+            small.page_size_bytes * 2 + large.page_size_bytes
+        )
+    finally:
+        scheduler.close()
 
 
 def test_planner_uses_request_wise_placements() -> None:

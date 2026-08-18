@@ -30,9 +30,10 @@ def test_layer_region_rejects_ambiguous_block_axis() -> None:
 
 def test_register_kv_caches_tracks_distinct_page_sizes() -> None:
     store = OrbitFlowLayerStore(("small", "large"), 0, 3)
+    backing = torch.empty(3 * 24, dtype=torch.int8)
     caches = {
-        "small": torch.empty((3, 8), dtype=torch.int8),
-        "large": torch.empty((2, 3, 8), dtype=torch.int8),
+        "small": torch.as_strided(backing, (3, 8), (24, 1)),
+        "large": torch.as_strided(backing, (3, 16), (24, 1), storage_offset=8),
     }
 
     with patch("torch.cuda.Stream", return_value=Mock()):
@@ -40,14 +41,17 @@ def test_register_kv_caches_tracks_distinct_page_sizes() -> None:
 
     assert store._regions["small"].page_size_bytes == 8
     assert store._regions["large"].page_size_bytes == 16
+    assert store._regions["small"].block_stride_bytes == 24
+    assert store._regions["large"].block_stride_bytes == 24
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_static_layer_copy_round_trips_distinct_page_sizes() -> None:
     store = OrbitFlowLayerStore(("small", "large"), 0, 3)
+    backing = torch.empty(3 * 24, dtype=torch.int8, device="cuda")
     caches = {
-        "small": torch.empty((3, 8), dtype=torch.int8, device="cuda"),
-        "large": torch.empty((3, 16), dtype=torch.int8, device="cuda"),
+        "small": torch.as_strided(backing, (3, 8), (24, 1)),
+        "large": torch.as_strided(backing, (3, 16), (24, 1), storage_offset=8),
     }
     store.register_kv_caches(caches)
     store.begin_batch(

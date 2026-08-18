@@ -93,6 +93,14 @@ def _mock_vllm_config(kv_connector_extra_config: dict[str, str] | None = None):
     return config
 
 
+def _mock_orbitflow_config():
+    config = _mock_vllm_config()
+    config.kv_transfer_config = MagicMock()
+    config.kv_transfer_config.kv_connector = "OrbitFlowConnector"
+    config.kv_transfer_config.kv_connector_extra_config = {}
+    return config
+
+
 def _run(n_c4=3, n_c128=2, n_swa=5, mem=100 * 1024 * 1024):
     groups = _make_groups(n_c4, n_c128, n_swa)
     return _get_kv_cache_config_packed(_mock_vllm_config(), groups, mem)
@@ -179,6 +187,31 @@ class TestInterleavedPacking:
             KVCacheTensor(size=page_size * 32, shared_by=["full.0", "sw.0", "sw.1"]),
             KVCacheTensor(size=page_size * 32, shared_by=["full.1", "sw.2", "sw.3"]),
         ]
+
+    def test_orbitflow_packs_distinct_page_sizes_without_opt_in(self):
+        small = _make_full_spec()
+        large = FullAttentionSpec(
+            block_size=small.block_size,
+            num_kv_heads=small.num_kv_heads * 2,
+            head_size=small.head_size,
+            dtype=small.dtype,
+        )
+        stride = small.page_size_bytes + large.page_size_bytes
+        groups = [
+            KVCacheGroupSpec(["small"], small),
+            KVCacheGroupSpec(["large"], large),
+        ]
+
+        config = get_kv_cache_config_from_groups(
+            _mock_orbitflow_config(), groups, available_memory=stride * 32
+        )
+
+        assert config.num_blocks == 32
+        assert {tensor.block_stride for tensor in config.kv_cache_tensors} == {stride}
+        assert {tuple(tensor.shared_by) for tensor in config.kv_cache_tensors} == {
+            ("small",),
+            ("large",),
+        }
 
     def test_hma_attention_groups_use_packed_backing_with_enable_cross_layers(self):
         full = _make_full_spec()

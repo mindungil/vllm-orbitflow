@@ -1256,6 +1256,13 @@ def _use_packed_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> bool:
+    from vllm.v1.orbitflow.config import is_orbitflow_enabled
+
+    if is_orbitflow_enabled(vllm_config):
+        # OrbitFlow gives every attention layer its own block table and reuses
+        # block IDs across layers. Pack page-size classes into one physical
+        # block stride so heterogeneous layer pages keep that shared ID space.
+        return len(kv_cache_groups) > 1
     is_dsv4 = all(
         isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
         for group in kv_cache_groups
@@ -1399,10 +1406,10 @@ def get_kv_cache_config_from_groups(
     orbitflow_num_resident_layers = 0
     orbitflow_num_staging_banks = 1
     if is_orbitflow_enabled(vllm_config):
-        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
-        orbitflow_prefetch_distance = int(
-            extra_config.get("prefetch_distance", 2)
-        )
+        transfer_config = vllm_config.kv_transfer_config
+        assert transfer_config is not None
+        extra_config = transfer_config.kv_connector_extra_config or {}
+        orbitflow_prefetch_distance = int(extra_config.get("prefetch_distance", 2))
         orbitflow_num_staging_banks = int(
             extra_config.get(
                 "num_staging_banks",
@@ -1410,9 +1417,7 @@ def get_kv_cache_config_from_groups(
             )
         )
         if orbitflow_num_staging_banks < orbitflow_prefetch_distance + 1:
-            raise ValueError(
-                "num_staging_banks must be at least prefetch_distance + 1"
-            )
+            raise ValueError("num_staging_banks must be at least prefetch_distance + 1")
         num_layers = len(kv_cache_groups)
         orbitflow_num_resident_layers = int(
             extra_config.get("num_resident_layers", num_layers)
@@ -1425,9 +1430,7 @@ def get_kv_cache_config_from_groups(
                 )
                 requested = max(
                     orbitflow_num_staging_banks,
-                    num_blocks
-                    * orbitflow_num_staging_banks
-                    // physical_groups,
+                    num_blocks * orbitflow_num_staging_banks // physical_groups,
                 )
                 requested = min(requested, num_blocks - 1)
             else:
@@ -1442,9 +1445,7 @@ def get_kv_cache_config_from_groups(
             )
         orbitflow_num_staging_blocks = requested
         if requested and requested < orbitflow_num_staging_banks:
-            raise ValueError(
-                "num_staging_blocks must be at least num_staging_banks"
-            )
+            raise ValueError("num_staging_blocks must be at least num_staging_banks")
         if not 0 <= orbitflow_num_resident_layers <= num_layers:
             raise ValueError(
                 "num_resident_layers must be between zero and the model layer count"

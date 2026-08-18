@@ -129,11 +129,11 @@ Current constraints are enforced at startup:
 
 - tensor parallelism is supported; pipeline parallelism is not;
 - Token Deposit currently requires data parallel size 1;
-- full/dense attention layers with a uniform KV page size;
+- full/dense attention layers (different per-layer KV page sizes are packed
+  into a shared physical block stride);
 - no speculative decoding;
 - prefix caching disabled.
 - synchronous scheduling (the connector disables async scheduling);
-- uniform full/dense-attention KV page sizes.
 
 `validate_transfers` deliberately excludes the blocks written by the current
 forward from its pre-update H2D comparison. Compiled and eager attention may
