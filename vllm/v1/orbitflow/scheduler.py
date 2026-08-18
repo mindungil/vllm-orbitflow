@@ -867,12 +867,21 @@ class OrbitFlowConnectorScheduler:
     def take_ready_migrations(
         self,
         available_blocks: int | None = None,
+        in_flight_request_ids: frozenset[str] = frozenset(),
     ) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
+        fenced = set(self._ready_migrations).intersection(in_flight_request_ids)
+        self._fenced_migration_request_ids = fenced
+        eligible = {
+            req_id: migration
+            for req_id, migration in self._ready_migrations.items()
+            if req_id not in fenced
+        }
         if available_blocks is None:
-            ready = self._ready_migrations
-            self._ready_migrations = {}
-            self._applying_migrations = ready
-            return ready
+            self._ready_migrations = {
+                req_id: self._ready_migrations[req_id] for req_id in fenced
+            }
+            self._applying_migrations = eligible
+            return eligible
 
         # The scheduler-side resident-capacity model intentionally excludes
         # allocator details such as cached-but-evictable blocks. Revalidate
@@ -881,7 +890,7 @@ class OrbitFlowConnectorScheduler:
         # selected promotion, so demotion capacity can be counted atomically.
         selected = {}
         remaining = {}
-        for req_id, migration in self._ready_migrations.items():
+        for req_id, migration in eligible.items():
             current, target = migration
             freed = self._migration_blocks_freed(req_id, current, target)
             required = self._migration_blocks_required(req_id, current, target)
@@ -900,12 +909,20 @@ class OrbitFlowConnectorScheduler:
                 available_blocks -= net_required
 
         self._ready_migrations = {
-            req_id: migration
-            for req_id, migration in remaining.items()
-            if req_id not in selected
+            **{req_id: self._ready_migrations[req_id] for req_id in fenced},
+            **{
+                req_id: migration
+                for req_id, migration in remaining.items()
+                if req_id not in selected
+            },
         }
         self._applying_migrations = selected
         return selected
+
+    def take_fenced_migration_request_ids(self) -> tuple[str, ...]:
+        fenced = tuple(sorted(getattr(self, "_fenced_migration_request_ids", ())))
+        self._fenced_migration_request_ids = set()
+        return fenced
 
     def _migration_blocks_required(
         self,

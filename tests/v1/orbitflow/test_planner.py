@@ -11,6 +11,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.orbitflow_connector import (
+    OrbitFlowConnector,
+)
 from vllm.v1.core.sched.scheduler import Scheduler as CoreScheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -111,6 +114,26 @@ def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
         )
     finally:
         scheduler.close()
+
+
+def test_connector_preserves_async_scheduling() -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={},
+        ),
+        speculative_config=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+
+    OrbitFlowConnector._validate_config(config)
+
+    assert config.scheduler_config.async_scheduling is True
 
 
 def test_planner_uses_request_wise_placements() -> None:
@@ -887,6 +910,57 @@ def test_ready_demotions_release_capacity_before_promotions() -> None:
         "promote": ((0,), (0, 1)),
     }
     assert scheduler._ready_migrations == {}
+
+
+def test_ready_migration_waits_for_request_inflight_fence() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    migration = ((0, 1), (0,))
+    scheduler._ready_migrations = {"request": migration}
+    scheduler._applying_migrations = {}
+
+    assert (
+        scheduler.take_ready_migrations(in_flight_request_ids=frozenset({"request"}))
+        == {}
+    )
+    assert scheduler.take_fenced_migration_request_ids() == ("request",)
+    assert scheduler.take_fenced_migration_request_ids() == ()
+    assert scheduler._ready_migrations == {"request": migration}
+
+    assert scheduler.take_ready_migrations() == {"request": migration}
+    assert scheduler._ready_migrations == {}
+
+
+def test_inflight_fence_does_not_block_other_ready_migrations() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._request_block_ids = {
+        "in-flight": [[1], [2]],
+        "idle": [[3], [4]],
+    }
+    scheduler._ready_migrations = {
+        "in-flight": ((0, 1), (0,)),
+        "idle": ((0, 1), (0,)),
+    }
+    scheduler._applying_migrations = {}
+
+    assert scheduler.take_ready_migrations(
+        available_blocks=0,
+        in_flight_request_ids=frozenset({"in-flight"}),
+    ) == {"idle": ((0, 1), (0,))}
+    assert scheduler.take_fenced_migration_request_ids() == ("in-flight",)
+    assert scheduler._ready_migrations == {
+        "in-flight": ((0, 1), (0,)),
+    }
+
+
+def test_core_tracks_request_gpu_fences() -> None:
+    scheduler = CoreScheduler.__new__(CoreScheduler)
+    scheduler.processed_step_seq = 4
+    scheduler.requests = {
+        "done": SimpleNamespace(request_id="done", last_sched_seq=4),
+        "in-flight": SimpleNamespace(request_id="in-flight", last_sched_seq=5),
+    }
+
+    assert scheduler._get_in_flight_request_ids() == frozenset({"in-flight"})
 
 
 def test_layer_swap_is_split_into_demotion_then_promotion() -> None:

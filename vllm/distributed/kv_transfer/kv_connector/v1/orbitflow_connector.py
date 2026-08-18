@@ -196,9 +196,17 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.prepare_requests(list(requests), step)
 
-    def take_ready_orbitflow_migrations(self, available_blocks=None):
+    def take_ready_orbitflow_migrations(
+        self, available_blocks=None, in_flight_request_ids=frozenset()
+    ):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.take_ready_migrations(available_blocks)
+        return self.connector_scheduler.take_ready_migrations(
+            available_blocks, in_flight_request_ids
+        )
+
+    def take_fenced_orbitflow_migration_request_ids(self):
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_fenced_migration_request_ids()
 
     def update_orbitflow_migrated_block_ids(self, request_block_ids):
         assert self.connector_scheduler is not None
@@ -284,7 +292,6 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
 
     @staticmethod
     def _validate_config(vllm_config: VllmConfig) -> None:
-        vllm_config.scheduler_config.async_scheduling = False
         parallel_config = vllm_config.parallel_config
         extra_config = get_orbitflow_extra_config(vllm_config)
         if (

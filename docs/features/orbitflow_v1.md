@@ -48,6 +48,12 @@ synchronized first, every tensor-parallel worker acknowledges completion,
 then the scheduler atomically rewrites block ownership and the worker loads
 promoted layers into their new pages.
 
+With asynchronous scheduling, a completed deposit may be reported while a
+newer batch for the same request is still executing against the old block
+table. OrbitFlow uses V1's existing per-request scheduling fence to hold that
+request for one scheduling turn, drains its in-flight GPU work, and only then
+rewrites or releases its blocks.
+
 The planner models the paper's per-request offload-distance candidates,
 per-layer communication flow and stalls, GPU capacity, Token-Deposit latency
 margin, SLO violation budget, and placement decode window. When
@@ -133,7 +139,6 @@ Current constraints are enforced at startup:
   into a shared physical block stride);
 - no speculative decoding;
 - prefix caching disabled.
-- synchronous scheduling (the connector disables async scheduling);
 
 `validate_transfers` deliberately excludes the blocks written by the current
 forward from its pre-update H2D comparison. Compiled and eager attention may
