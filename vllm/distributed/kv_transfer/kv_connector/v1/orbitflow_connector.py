@@ -37,6 +37,13 @@ from vllm.v1.request import Request
 class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
     """Layer-wise V1 connector for OrbitFlow's reusable staging pages."""
 
+    # These proposers use only the target model's KV cache. V1 remains the
+    # authority for speculative reservation, acceptance/rejection, and block
+    # lifetime; OrbitFlow only moves the resulting (possibly provisional) KV
+    # pages. Model-based proposers add draft attention/KV topology and need a
+    # separate layer-placement implementation before they can be enabled.
+    _SUPPORTED_SPECULATIVE_METHODS = frozenset({"ngram", "ngram_gpu"})
+
     @property
     def load_before_kv_update(self) -> bool:
         return True
@@ -305,9 +312,16 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
             raise NotImplementedError(
                 "OrbitFlow does not support pipeline parallelism yet"
             )
-        if vllm_config.speculative_config is not None:
+        speculative_config = vllm_config.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.method
+            not in OrbitFlowConnector._SUPPORTED_SPECULATIVE_METHODS
+        ):
             raise NotImplementedError(
-                "OrbitFlow does not support speculative decoding yet"
+                "OrbitFlow supports V1 speculative decoding only with "
+                "target-KV-only ngram proposers (ngram or ngram_gpu); "
+                f"unsupported method: {speculative_config.method!r}"
             )
         if vllm_config.cache_config.enable_prefix_caching:
             raise NotImplementedError(

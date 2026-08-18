@@ -169,6 +169,23 @@ class OrbitFlowConnectorScheduler:
     def close(self) -> None:
         self._controller.close()
 
+    def _provisional_dirty_block_range(
+        self, num_computed_tokens: int, num_scheduled_tokens: int
+    ) -> tuple[int, int]:
+        """Return blocks touched by the V1 step's optimistic token frontier.
+
+        V1 corrects ``num_computed_tokens`` after speculative verification.
+        OrbitFlow must nevertheless preserve every block written by the current
+        step because async V1 may consume that provisional KV before the result
+        is reconciled. Rejected tails are left stale and are made unreachable by
+        V1's corrected sequence length, then overwritten by later token writes.
+        """
+        return (
+            num_computed_tokens // self._block_size,
+            (num_computed_tokens + num_scheduled_tokens + self._block_size - 1)
+            // self._block_size,
+        )
+
     def build_connector_meta(self, scheduler_output) -> OrbitFlowConnectorMetadata:
         self._update_request_block_ids(scheduler_output)
         for req_id in scheduler_output.finished_req_ids:
@@ -253,15 +270,9 @@ class OrbitFlowConnectorScheduler:
                 if (request := self._requests.get(req_id)) is not None
             },
             request_dirty_block_ranges={
-                req_id: (
-                    request.num_computed_tokens // self._block_size,
-                    (
-                        request.num_computed_tokens
-                        + num_scheduled_tokens
-                        + self._block_size
-                        - 1
-                    )
-                    // self._block_size,
+                req_id: self._provisional_dirty_block_range(
+                    request.num_computed_tokens,
+                    num_scheduled_tokens,
                 )
                 for req_id, num_scheduled_tokens in {
                     **{req_id: 0 for req_id in deposit_ids},

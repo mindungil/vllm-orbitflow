@@ -43,6 +43,16 @@ Normal decode stores copy only the logical KV blocks intersecting the tokens
 scheduled in that forward; unchanged context pages remain in their durable
 CPU backing. A residence demotion still deposits the complete layer arena
 before its GPU pages are reassigned.
+
+V1 speculative decoding is supported for the `ngram` and `ngram_gpu`
+proposers. These methods add no draft-model KV layers, so V1 remains the sole
+owner of speculative slot reservation, accept/reject reconciliation, and KV
+block lifetime. OrbitFlow copies every block touched by the optimistic V1
+frontier; bytes for rejected token positions may remain in the final partial
+block, but V1's corrected sequence length makes them unreachable and later
+token writes overwrite them. With async `ngram_gpu`, the same in-flight fence
+used for ordinary async scheduling prevents migration, detach, or block reuse
+until V1 has reconciled the speculative result.
 Residence changes use a two-step protocol: demoted layers are deposited and
 synchronized first, every tensor-parallel worker acknowledges completion,
 then the scheduler atomically rewrites block ownership and the worker loads
@@ -137,7 +147,10 @@ Current constraints are enforced at startup:
 - Token Deposit currently requires data parallel size 1;
 - full/dense attention layers (different per-layer KV page sizes are packed
   into a shared physical block stride);
-- no speculative decoding;
+- speculative decoding is limited to the target-KV-only `ngram` and
+  `ngram_gpu` proposers; model-based proposers such as EAGLE, MTP, and
+  `draft_model` remain disabled until their draft KV layers have explicit
+  OrbitFlow placement semantics;
 - prefix caching disabled.
 
 `validate_transfers` deliberately excludes the blocks written by the current

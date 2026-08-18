@@ -136,6 +136,65 @@ def test_connector_preserves_async_scheduling() -> None:
     assert config.scheduler_config.async_scheduling is True
 
 
+@pytest.mark.parametrize("method", ["ngram", "ngram_gpu"])
+def test_connector_accepts_v1_target_kv_speculative_methods(method: str) -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=method == "ngram_gpu"),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={},
+        ),
+        speculative_config=SimpleNamespace(method=method),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+
+    OrbitFlowConnector._validate_config(config)
+
+
+@pytest.mark.parametrize("method", ["eagle", "mtp", "draft_model", "custom_class"])
+def test_connector_rejects_speculative_methods_with_unverified_kv_topology(
+    method: str,
+) -> None:
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={},
+        ),
+        speculative_config=SimpleNamespace(method=method),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+    )
+
+    with pytest.raises(
+        NotImplementedError,
+        match="target-KV-only ngram proposers",
+    ):
+        OrbitFlowConnector._validate_config(config)
+
+
+def test_speculative_dirty_range_preserves_optimistic_v1_writes() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._block_size = 16
+
+    # The V1 step starts in a partially filled block and verifies four draft
+    # positions, so OrbitFlow must preserve both touched blocks before the
+    # accept/reject result is known.
+    assert scheduler._provisional_dirty_block_range(31, 4) == (1, 3)
+
+    # After V1 rejects three positions it corrects the logical frontier. The
+    # next step naturally starts from that corrected position; OrbitFlow does
+    # not need its own rollback state.
+    assert scheduler._provisional_dirty_block_range(32, 1) == (2, 3)
+
+
 def test_planner_uses_request_wise_placements() -> None:
     planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=500))
 
