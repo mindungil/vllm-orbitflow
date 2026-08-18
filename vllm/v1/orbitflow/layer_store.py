@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -17,6 +18,45 @@ from vllm.v1.orbitflow.profiler import (
 )
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class LayerKVRegion:
+    """Resolved GPU block region for one logical attention layer."""
+
+    layer_name: str
+    layer_index: int
+    blocks: torch.Tensor
+
+    @classmethod
+    def from_tensor(
+        cls,
+        layer_name: str,
+        layer_index: int,
+        tensor: torch.Tensor,
+        num_blocks: int,
+    ) -> "LayerKVRegion":
+        block_dims = [
+            dim for dim, size in enumerate(tensor.shape) if size == num_blocks
+        ]
+        if len(block_dims) != 1:
+            raise RuntimeError(
+                f"cannot identify KV cache block dimension for {layer_name!r} "
+                f"from shape {tuple(tensor.shape)} and num_blocks={num_blocks}"
+            )
+        return cls(
+            layer_name=layer_name,
+            layer_index=layer_index,
+            blocks=tensor.movedim(block_dims[0], 0),
+        )
+
+    @property
+    def page_size_bytes(self) -> int:
+        return self.blocks[0].nbytes
+
+    @property
+    def block_stride_bytes(self) -> int:
+        return self.blocks.stride(0) * self.blocks.element_size()
 
 
 class OrbitFlowLayerStore:
@@ -50,7 +90,7 @@ class OrbitFlowLayerStore:
             if self._nvme_bytes <= 0:
                 raise ValueError("nvme_bytes must be positive with nvme_path")
             self._nvme_path.mkdir(parents=True, exist_ok=True)
-        self._kv_caches: dict[str, torch.Tensor] = {}
+        self._regions: dict[str, LayerKVRegion] = {}
         self._request_blocks: dict[str, tuple[tuple[int, ...], ...]] = {}
         self._active_request_ids: tuple[str, ...] = ()
         self._resident_layers: dict[str, frozenset[int]] = {}
@@ -80,8 +120,22 @@ class OrbitFlowLayerStore:
         self._profiler = OrbitFlowRuntimeProfiler()
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
-        self._kv_caches = kv_caches
-        device = next(iter(kv_caches.values())).device
+        missing = set(self._layer_names) - kv_caches.keys()
+        if missing:
+            raise KeyError(f"missing OrbitFlow KV caches: {sorted(missing)}")
+        self._regions = {
+            layer_name: LayerKVRegion.from_tensor(
+                layer_name,
+                layer_index,
+                kv_caches[layer_name],
+                self._num_gpu_blocks,
+            )
+            for layer_index, layer_name in enumerate(self._layer_names)
+        }
+        devices = {region.blocks.device for region in self._regions.values()}
+        if len(devices) != 1:
+            raise ValueError("all OrbitFlow KV regions must use the same device")
+        (device,) = devices
         self._stream = torch.cuda.Stream(device=device)
 
     def begin_batch(
@@ -99,8 +153,7 @@ class OrbitFlowLayerStore:
         for req_id, groups in request_blocks.items():
             previous = self._request_blocks.get(req_id)
             if previous is None or any(
-                len(old) != len(new)
-                for old, new in zip(previous, groups, strict=True)
+                len(old) != len(new) for old, new in zip(previous, groups, strict=True)
             ):
                 topology_changed = True
                 break
@@ -175,21 +228,18 @@ class OrbitFlowLayerStore:
                 if not self._needs_cpu_arena(req_id, layer_idx):
                     continue
                 layer_name = self._layer_names[layer_idx]
-                kv_layer = self._kv_caches[layer_name]
+                region = self._region(layer_name)
                 num_blocks = len(groups[layer_idx])
                 key = (req_id, layer_name)
                 current = self._cpu.get(key)
                 if current is None and key in self._nvme:
                     current = self._get_cpu(key)
                 if current is None or current.shape[0] < num_blocks:
-                    block = self._block_view(kv_layer, 0)
-                    new_bytes = (
-                        num_blocks * block.numel() * block.element_size()
-                    )
+                    block = region.blocks[0]
+                    new_bytes = num_blocks * region.page_size_bytes
                     self._make_cpu_room(
                         max(
-                            new_bytes
-                            - (current.nbytes if current is not None else 0),
+                            new_bytes - (current.nbytes if current is not None else 0),
                             0,
                         ),
                         exclude={key},
@@ -211,9 +261,7 @@ class OrbitFlowLayerStore:
         request_ids: tuple[str, ...] | None = None,
     ) -> None:
         layer_idx = self._layer_indices[layer_name]
-        requested = (
-            self._active_request_ids if request_ids is None else request_ids
-        )
+        requested = self._active_request_ids if request_ids is None else request_ids
         loaded = self._loaded_requests.setdefault(layer_name, set())
         selected = tuple(
             req_id
@@ -223,7 +271,7 @@ class OrbitFlowLayerStore:
         if not selected:
             return
         stream = self._require_stream()
-        kv_layer = self._kv_caches[layer_name]
+        region = self._region(layer_name)
         with torch.cuda.stream(stream):
             start = self._profiler.start_transfer(stream)
             num_bytes = 0
@@ -232,7 +280,7 @@ class OrbitFlowLayerStore:
                 groups = self._request_blocks[req_id]
                 gpu_ids = groups[layer_idx]
                 src = self._get_cpu((req_id, layer_name))
-                gpu = self._blocks_view(kv_layer)
+                gpu = region.blocks
                 for logical_idx, gpu_id, count in self._transfer_runs(gpu_ids):
                     source = src.narrow(0, logical_idx, count)
                     target = gpu.narrow(0, gpu_id, count)
@@ -252,11 +300,9 @@ class OrbitFlowLayerStore:
     ) -> None:
         layer_idx = self._layer_indices[layer_name]
         compute_stream = torch.cuda.current_stream(
-            self._kv_caches[layer_name].device
+            self._region(layer_name).blocks.device
         )
-        requested = (
-            self._active_request_ids if request_ids is None else request_ids
-        )
+        requested = self._active_request_ids if request_ids is None else request_ids
         self._executed_request_ids.update(requested)
         if not self._has_offloaded_request(layer_idx, request_ids):
             self._profiler.record_compute_start(layer_name, compute_stream)
@@ -270,8 +316,7 @@ class OrbitFlowLayerStore:
         self._completed_force_loads.update(
             (req_id, layer_idx)
             for req_id in requested
-            if req_id in loaded
-            and layer_idx in self._force_load_layers.get(req_id, ())
+            if req_id in loaded and layer_idx in self._force_load_layers.get(req_id, ())
         )
         if self._validate_transfers:
             pending_validation = tuple(
@@ -287,9 +332,7 @@ class OrbitFlowLayerStore:
                 # every backend. Explicitly fence this debug-only path.
                 for event in load_events:
                     event.synchronize()
-                self._validate_layer(
-                    layer_name, layer_idx, pending_validation
-                )
+                self._validate_layer(layer_name, layer_idx, pending_validation)
                 self._validated_layers.update(
                     (req_id, layer_name) for req_id in pending_validation
                 )
@@ -300,15 +343,11 @@ class OrbitFlowLayerStore:
         request_ids: tuple[str, ...] | None = None,
     ) -> None:
         layer_idx = self._layer_indices[layer_name]
-        kv_layer = self._kv_caches[layer_name]
-        compute_stream = torch.cuda.current_stream(kv_layer.device)
+        region = self._region(layer_name)
+        compute_stream = torch.cuda.current_stream(region.blocks.device)
         self._profiler.record_compute_end(layer_name, compute_stream)
-        requested = (
-            self._active_request_ids if request_ids is None else request_ids
-        )
-        if not any(
-            self._needs_store(req_id, layer_idx) for req_id in requested
-        ):
+        requested = self._active_request_ids if request_ids is None else request_ids
+        if not any(self._needs_store(req_id, layer_idx) for req_id in requested):
             return
         stream = self._require_stream()
         stream.wait_stream(compute_stream)
@@ -324,7 +363,7 @@ class OrbitFlowLayerStore:
                 groups = self._request_blocks[req_id]
                 gpu_ids = groups[layer_idx]
                 dst = self._get_cpu((req_id, layer_name))
-                gpu = self._blocks_view(kv_layer)
+                gpu = region.blocks
                 block_start, block_end = self._store_block_range(
                     req_id, layer_idx, len(gpu_ids)
                 )
@@ -343,9 +382,7 @@ class OrbitFlowLayerStore:
 
     def release(self, request_id: str) -> None:
         nvme_items = [
-            metadata
-            for key, metadata in self._nvme.items()
-            if key[0] == request_id
+            metadata for key, metadata in self._nvme.items() if key[0] == request_id
         ]
         if nvme_items:
             logger.info(
@@ -379,12 +416,8 @@ class OrbitFlowLayerStore:
         layer_idx: int,
         request_ids: tuple[str, ...] | None = None,
     ) -> bool:
-        requested = (
-            self._active_request_ids if request_ids is None else request_ids
-        )
-        return any(
-            self._needs_load(req_id, layer_idx) for req_id in requested
-        )
+        requested = self._active_request_ids if request_ids is None else request_ids
+        return any(self._needs_load(req_id, layer_idx) for req_id in requested)
 
     def _needs_load(self, request_id: str, layer_idx: int) -> bool:
         return layer_idx not in self._resident_layers.get(
@@ -399,19 +432,16 @@ class OrbitFlowLayerStore:
         )
 
     def _needs_store(self, request_id: str, layer_idx: int) -> bool:
-        return (
-            layer_idx not in self._resident_layers.get(request_id, ())
-            or layer_idx in self._deposit_layers.get(request_id, ())
-        )
+        return layer_idx not in self._resident_layers.get(
+            request_id, ()
+        ) or layer_idx in self._deposit_layers.get(request_id, ())
 
     def _store_block_range(
         self, request_id: str, layer_idx: int, num_blocks: int
     ) -> tuple[int, int]:
         if layer_idx in self._deposit_layers.get(request_id, ()):
             return 0, num_blocks
-        start, end = self._dirty_block_ranges.get(
-            request_id, (0, num_blocks)
-        )
+        start, end = self._dirty_block_ranges.get(request_id, (0, num_blocks))
         return min(start, num_blocks), min(end, num_blocks)
 
     def _has_backing(self, request_id: str, layer_idx: int) -> bool:
@@ -450,7 +480,7 @@ class OrbitFlowLayerStore:
         layer_idx: int,
         request_ids: tuple[str, ...],
     ) -> None:
-        gpu = self._blocks_view(self._kv_caches[layer_name])
+        gpu = self._region(layer_name).blocks
         for req_id in request_ids:
             if not self._needs_store(req_id, layer_idx):
                 continue
@@ -494,10 +524,8 @@ class OrbitFlowLayerStore:
         layer_idx: int,
         request_ids: tuple[str, ...] | None = None,
     ) -> None:
-        kv_layer = self._kv_caches[layer_name]
-        requested = (
-            self._active_request_ids if request_ids is None else request_ids
-        )
+        region = self._region(layer_name)
+        requested = self._active_request_ids if request_ids is None else request_ids
         for req_id in requested:
             if not self._needs_load(req_id, layer_idx):
                 continue
@@ -506,14 +534,10 @@ class OrbitFlowLayerStore:
                 continue
             groups = self._request_blocks[req_id]
             expected_arena = self._get_cpu((req_id, layer_name))
-            valid_blocks = self._valid_prefix_blocks.get(
-                req_id, len(groups[layer_idx])
-            )
-            for logical_idx, gpu_id in enumerate(
-                groups[layer_idx][:valid_blocks]
-            ):
+            valid_blocks = self._valid_prefix_blocks.get(req_id, len(groups[layer_idx]))
+            for logical_idx, gpu_id in enumerate(groups[layer_idx][:valid_blocks]):
                 expected = expected_arena[logical_idx]
-                actual = self._blocks_view(kv_layer)[gpu_id]
+                actual = region.blocks[gpu_id]
                 actual_cpu = actual.cpu()
                 if not torch.equal(actual_cpu, expected):
                     mismatch = actual_cpu != expected
@@ -528,21 +552,13 @@ class OrbitFlowLayerStore:
                         f"first_actual={actual_cpu.flatten()[first].item()}"
                     )
 
-    def _block_view(self, kv_layer: torch.Tensor, block_id: int) -> torch.Tensor:
-        return self._blocks_view(kv_layer)[block_id]
-
-    def _blocks_view(self, kv_layer: torch.Tensor) -> torch.Tensor:
-        block_dims = [
-            dim
-            for dim, size in enumerate(kv_layer.shape)
-            if size == self._num_gpu_blocks
-        ]
-        if len(block_dims) != 1:
+    def _region(self, layer_name: str) -> LayerKVRegion:
+        try:
+            return self._regions[layer_name]
+        except KeyError as error:
             raise RuntimeError(
-                "cannot identify KV cache block dimension from shape "
-                f"{tuple(kv_layer.shape)} and num_blocks={self._num_gpu_blocks}"
-            )
-        return kv_layer.movedim(block_dims[0], 0)
+                f"KV cache region for {layer_name!r} is not registered"
+            ) from error
 
     @staticmethod
     def _contiguous_runs(
@@ -555,9 +571,7 @@ class OrbitFlowLayerStore:
         gpu_start = gpu_ids[0]
         for logical_idx in range(1, len(gpu_ids)):
             if gpu_ids[logical_idx] != gpu_ids[logical_idx - 1] + 1:
-                runs.append(
-                    (logical_start, gpu_start, logical_idx - logical_start)
-                )
+                runs.append((logical_start, gpu_start, logical_idx - logical_start))
                 logical_start = logical_idx
                 gpu_start = gpu_ids[logical_idx]
         runs.append((logical_start, gpu_start, len(gpu_ids) - logical_start))
@@ -566,16 +580,13 @@ class OrbitFlowLayerStore:
     def collect_profile(self) -> OrbitFlowProfile:
         return self._profiler.collect()
 
-    def _transfer_runs(
-        self, gpu_ids: tuple[int, ...]
-    ) -> list[tuple[int, int, int]]:
+    def _transfer_runs(self, gpu_ids: tuple[int, ...]) -> list[tuple[int, int, int]]:
         if self._coalesce_transfers:
             return self._contiguous_runs(gpu_ids)
         return [(index, gpu_id, 1) for index, gpu_id in enumerate(gpu_ids)]
 
     def _copy_segments(
-        self,
-        segments: list[tuple[torch.Tensor, torch.Tensor]], *, is_store: bool
+        self, segments: list[tuple[torch.Tensor, torch.Tensor]], *, is_store: bool
     ) -> None:
         """Submit contiguous segments as one vLLM batched DMA operation.
 
@@ -659,16 +670,11 @@ class OrbitFlowLayerStore:
         self._touch(key)
         return tensor
 
-    def _make_cpu_room(
-        self, needed: int, *, exclude: set[tuple[str, str]]
-    ) -> None:
+    def _make_cpu_room(self, needed: int, *, exclude: set[tuple[str, str]]) -> None:
         if self._cpu_cache_bytes is None:
             return
         while self.cpu_bytes + needed > self._cpu_cache_bytes:
-            candidates = [
-                key for key in self._cpu
-                if key not in exclude
-            ]
+            candidates = [key for key in self._cpu if key not in exclude]
             if not candidates:
                 if needed > self._cpu_cache_bytes and self._nvme_path is not None:
                     return
@@ -691,9 +697,7 @@ class OrbitFlowLayerStore:
         existing_bytes = existing[3] if existing is not None else 0
         if self.nvme_used_bytes - existing_bytes + num_bytes > self._nvme_bytes:
             raise MemoryError("OrbitFlow NVMe cache budget exceeded")
-        digest = hashlib.sha256(
-            f"{key[0]}\0{key[1]}".encode()
-        ).hexdigest()
+        digest = hashlib.sha256(f"{key[0]}\0{key[1]}".encode()).hexdigest()
         path = self._nvme_path / f"{digest}.kv"
         with path.open("wb") as file:
             file.truncate(num_bytes)

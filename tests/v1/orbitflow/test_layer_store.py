@@ -1,11 +1,77 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
-from vllm.v1.orbitflow.layer_store import OrbitFlowLayerStore
+from vllm.v1.orbitflow.layer_store import LayerKVRegion, OrbitFlowLayerStore
+
+
+def test_layer_region_resolves_block_axis_and_page_size() -> None:
+    tensor = torch.empty((2, 5, 3), dtype=torch.float16)
+
+    region = LayerKVRegion.from_tensor("layer.0", 0, tensor, num_blocks=5)
+
+    assert region.layer_name == "layer.0"
+    assert region.layer_index == 0
+    assert region.blocks.shape == (5, 2, 3)
+    assert region.page_size_bytes == 12
+    assert region.block_stride_bytes == 6
+
+
+def test_layer_region_rejects_ambiguous_block_axis() -> None:
+    tensor = torch.empty((3, 2, 3))
+
+    with pytest.raises(RuntimeError, match="cannot identify KV cache block dimension"):
+        LayerKVRegion.from_tensor("layer.0", 0, tensor, num_blocks=3)
+
+
+def test_register_kv_caches_tracks_distinct_page_sizes() -> None:
+    store = OrbitFlowLayerStore(("small", "large"), 0, 3)
+    caches = {
+        "small": torch.empty((3, 8), dtype=torch.int8),
+        "large": torch.empty((2, 3, 8), dtype=torch.int8),
+    }
+
+    with patch("torch.cuda.Stream", return_value=Mock()):
+        store.register_kv_caches(caches)
+
+    assert store._regions["small"].page_size_bytes == 8
+    assert store._regions["large"].page_size_bytes == 16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_static_layer_copy_round_trips_distinct_page_sizes() -> None:
+    store = OrbitFlowLayerStore(("small", "large"), 0, 3)
+    caches = {
+        "small": torch.empty((3, 8), dtype=torch.int8, device="cuda"),
+        "large": torch.empty((3, 16), dtype=torch.int8, device="cuda"),
+    }
+    store.register_kv_caches(caches)
+    store.begin_batch(
+        {"request": ((0,), (1,))},
+        set(),
+        {"request": frozenset()},
+        {},
+    )
+    expected_small = torch.arange(8, dtype=torch.int8, device="cuda")
+    expected_large = torch.arange(16, dtype=torch.int8, device="cuda") + 20
+    caches["small"][0] = expected_small
+    caches["large"][1] = expected_large
+
+    store.store_layer("small", ("request",))
+    store.store_layer("large", ("request",))
+    store.wait_for_pending_saves()
+    caches["small"].zero_()
+    caches["large"].zero_()
+    store.start_load_layer("small", ("request",))
+    store.start_load_layer("large", ("request",))
+    store.wait_for_pending_saves()
+
+    assert torch.equal(caches["small"][0], expected_small)
+    assert torch.equal(caches["large"][1], expected_large)
 
 
 def test_transfer_validation_runs_once_per_layer_and_batch() -> None:
@@ -14,7 +80,7 @@ def test_transfer_validation_runs_once_per_layer_and_batch() -> None:
     store.start_load_layer = Mock()
     load_event = Mock()
     store._load_events["layer.0"] = [load_event]
-    store._kv_caches["layer.0"] = Mock(device="cuda")
+    store._regions["layer.0"] = LayerKVRegion("layer.0", 0, Mock(device="cuda"))
     store._active_request_ids = ("request",)
     store._validate_layer = Mock()
     store._profiler = Mock()
