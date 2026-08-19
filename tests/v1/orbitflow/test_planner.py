@@ -34,6 +34,13 @@ from vllm.v1.orbitflow import (
 )
 from vllm.v1.orbitflow.metadata import OrbitFlowWorkerMetadata
 from vllm.v1.orbitflow.scheduler import OrbitFlowConnectorScheduler
+from vllm.v1.orbitflow.solver import (
+    SolverBackendUnavailable,
+    SolverProblem,
+    SolverResult,
+    get_solver_backend,
+    get_solver_backend_order,
+)
 from vllm.v1.request import RequestStatus
 
 
@@ -50,6 +57,27 @@ def profile(
         compute_ms=1.0,
         transfer_ms_per_layer=transfer_ms,
         tbt_slo_ms=slo_ms,
+    )
+
+
+def solve_with_backend(
+    planner: OrbitFlowPlanner,
+    backend: str,
+    profiles: list[RequestProfile],
+    *,
+    deadline: float | None = None,
+) -> SolverResult:
+    if deadline is None:
+        deadline = time.perf_counter() + planner.config.solver_timeout_ms / 1000
+    return get_solver_backend(backend).solve(
+        SolverProblem(
+            config=planner.config,
+            profiles=profiles,
+            candidates=tuple(planner._candidates(item) for item in profiles),
+            deadline=deadline,
+            token_time=planner._token_time,
+            placement_window=planner._placement_window,
+        )
     )
 
 
@@ -90,6 +118,69 @@ def test_connector_owns_kv_layout_and_coordinator_policy() -> None:
         "num_resident_layers": 1,
         "num_staging_banks": 2,
     }
+
+
+def test_solver_backend_defaults_and_auto_order() -> None:
+    config = OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=400)
+
+    assert config.solver_backend == "gurobi"
+    assert [backend.name for backend in get_solver_backend_order("gurobi")] == [
+        "gurobi"
+    ]
+    assert [backend.name for backend in get_solver_backend_order("auto")] == [
+        "gurobi",
+        "highs",
+        "search",
+    ]
+
+
+def test_explicit_gurobi_reports_unavailable_backend(monkeypatch) -> None:
+    backend = get_solver_backend("gurobi")
+
+    def unavailable(*_args) -> SolverResult:
+        raise SolverBackendUnavailable("gurobi", "unavailable", "missing Gurobi")
+
+    monkeypatch.setattr(backend, "solve", unavailable)
+    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=400))
+
+    with pytest.raises(RuntimeError, match="missing Gurobi"):
+        planner.plan(
+            [profile("request")],
+            epoch=1,
+            step=0,
+            reason=PlacementReason.INITIAL,
+        )
+
+
+def test_auto_falls_back_through_registered_backends(monkeypatch) -> None:
+    gurobi = get_solver_backend("gurobi")
+    highs = get_solver_backend("highs")
+
+    def unavailable(*_args) -> SolverResult:
+        raise SolverBackendUnavailable("gurobi", "unavailable", "missing Gurobi")
+
+    monkeypatch.setattr(gurobi, "solve", unavailable)
+    monkeypatch.setattr(highs, "solve", lambda *_: SolverResult(None, "highs_error"))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(
+            num_layers=4,
+            gpu_capacity_bytes=400,
+            solver_backend="auto",
+        )
+    )
+
+    placement = planner.plan(
+        [profile("request")],
+        epoch=1,
+        step=0,
+        reason=PlacementReason.INITIAL,
+    )
+
+    assert placement.solver_backend == "search"
+    assert placement.solver_attempts[:2] == (
+        ("gurobi", "unavailable"),
+        ("highs", "highs_error"),
+    )
 
 
 def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
@@ -263,7 +354,9 @@ def test_async_speculative_dirty_range_includes_v1_reconciliation_window() -> No
 
 
 def test_planner_uses_request_wise_placements() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=500))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=500, solver_backend="search")
+    )
 
     placement = planner.plan(
         [
@@ -334,11 +427,13 @@ def test_search_rejects_a_one_step_growth_capacity_violation() -> None:
         kv_growth_bytes_per_step=60,
     )
 
-    assert planner._select_search([growing], (planner._candidates(growing),)) is None
+    assert solve_with_backend(planner, "search", [growing]).selection is None
 
 
 def test_planner_pauses_largest_request_when_infeasible() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300, solver_backend="search")
+    )
 
     placement = planner.plan(
         [profile("large", kv_bytes=200), profile("small", kv_bytes=100)],
@@ -356,6 +451,7 @@ def test_request_wise_ablation_can_disable_pause_resume() -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=600,
+            solver_backend="search",
             enable_pause_resume=False,
             max_slo_violations=0,
         )
@@ -379,7 +475,9 @@ def test_request_wise_ablation_can_disable_pause_resume() -> None:
 
 
 def test_planner_never_pauses_protected_admitted_request() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300, solver_backend="search")
+    )
 
     placement = planner.plan(
         [profile("admitted", kv_bytes=150), profile("waiting", kv_bytes=100)],
@@ -395,7 +493,7 @@ def test_planner_never_pauses_protected_admitted_request() -> None:
 
 def test_controller_replans_when_request_becomes_protected() -> None:
     controller = OrbitFlowController(
-        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300)
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=300, solver_backend="search")
     )
     initial = controller.update(
         [profile("a", kv_bytes=150), profile("b", kv_bytes=100)], step=0
@@ -413,7 +511,9 @@ def test_controller_replans_when_request_becomes_protected() -> None:
 
 
 def test_token_deposit_can_make_placement_feasible() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200, solver_backend="search")
+    )
     deposited = RequestProfile(
         request_id="request",
         kv_bytes_per_layer=100,
@@ -455,7 +555,9 @@ def test_scheduler_applies_token_deposit_slo_ratio() -> None:
 
 
 def test_planner_never_pauses_last_request_for_slo_only() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=200, solver_backend="search")
+    )
 
     placement = planner.plan(
         [profile("request", transfer_ms=100, slo_ms=1)],
@@ -469,7 +571,9 @@ def test_planner_never_pauses_last_request_for_slo_only() -> None:
 
 
 def test_planner_fails_fast_when_last_request_exceeds_capacity() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=100))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=100, solver_backend="search")
+    )
 
     with pytest.raises(MemoryError, match="cannot fit"):
         planner.plan(
@@ -485,6 +589,7 @@ def test_controller_replans_on_batch_change_and_profile_mismatch() -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             profile_mismatch_ratio=0.1,
         )
     )
@@ -509,6 +614,7 @@ def test_batch_change_bypasses_replan_stability_interval() -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             min_replan_interval_steps=16,
         )
     )
@@ -526,6 +632,7 @@ def test_async_controller_plans_batch_change_one_step_ahead() -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
         )
     )
@@ -568,6 +675,7 @@ def test_async_controller_writes_planner_trace(tmp_path) -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
             planner_trace_path=str(trace_path),
         )
@@ -580,7 +688,7 @@ def test_async_controller_writes_planner_trace(tmp_path) -> None:
     trace = json.loads(trace_path.read_text())
     assert trace["schema_version"] == 1
     assert trace["async_planning"] is True
-    assert trace["configured_solver_backend"] == "auto"
+    assert trace["configured_solver_backend"] == "search"
     assert trace["solver_runtime_versions"]["scipy"]
     assert trace["solver_runtime_versions"]["highs"]
     assert {event["event"] for event in trace["events"]} >= {
@@ -617,6 +725,7 @@ def test_planner_trace_checkpoint_remains_cumulative(tmp_path) -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=False,
             planner_trace_path=str(trace_path),
         )
@@ -676,6 +785,7 @@ def test_trace_checkpoint_waits_for_outstanding_plan(monkeypatch, tmp_path) -> N
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
             planner_trace_path=str(trace_path),
         )
@@ -711,6 +821,7 @@ def test_async_controller_never_applies_stale_batch_plan(monkeypatch) -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
         )
     )
@@ -752,6 +863,7 @@ def test_async_controller_propagates_solver_failure(monkeypatch) -> None:
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
         )
     )
@@ -778,7 +890,11 @@ def test_gurobi_timeout_without_incumbent_uses_capacity_fallback(monkeypatch) ->
             solver_timeout_ms=1,
         )
     )
-    monkeypatch.setattr(planner, "_select_gurobi", lambda *_, **__: None)
+    monkeypatch.setattr(
+        get_solver_backend("gurobi"),
+        "solve",
+        lambda *_: SolverResult(None, "deadline_no_incumbent"),
+    )
 
     placement = planner.plan(
         [profile("request", slo_ms=0.1)],
@@ -858,6 +974,7 @@ def test_shutdown_waits_for_outstanding_plan_and_flushes_trace(
         OrbitFlowConfig(
             num_layers=4,
             gpu_capacity_bytes=800,
+            solver_backend="search",
             async_planning=True,
             planner_trace_path=str(trace_path),
         )
@@ -1228,12 +1345,20 @@ def test_search_timeout_without_incumbent_stops_enumeration(monkeypatch) -> None
     candidates = (planner._candidates(request),)
     clock = iter((0.0, 1.0))
     monkeypatch.setattr(
-        "vllm.v1.orbitflow.planner.time.perf_counter", lambda: next(clock)
+        "vllm.v1.orbitflow.solver_backends.time.perf_counter", lambda: next(clock)
     )
     token_time = Mock(side_effect=AssertionError("deadline was ignored"))
     monkeypatch.setattr(planner, "_token_time", token_time)
 
-    assert planner._select_search([request], candidates) is None
+    problem = SolverProblem(
+        config=planner.config,
+        profiles=[request],
+        candidates=candidates,
+        deadline=0.5,
+        token_time=planner._token_time,
+        placement_window=planner._placement_window,
+    )
+    assert get_solver_backend("search").solve(problem).selection is None
     token_time.assert_not_called()
 
 
@@ -1916,7 +2041,9 @@ def test_pause_waits_for_residence_migration_block_table_commit() -> None:
 
 
 def test_block_allocator_reuses_staging_across_layers() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=20))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=20, solver_backend="search")
+    )
     placement = planner.plan(
         [
             RequestProfile("a", 10, 1, 1, 3),
@@ -1955,7 +2082,9 @@ def test_block_allocator_reuses_staging_across_layers() -> None:
 
 
 def test_block_allocator_rejects_staging_overflow() -> None:
-    planner = OrbitFlowPlanner(OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=10))
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(num_layers=2, gpu_capacity_bytes=10, solver_backend="search")
+    )
     placement = planner.plan(
         [
             RequestProfile(

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Reproducible long-context benchmark for OrbitFlow V1."""
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.inputs import TokensPrompt
+from vllm.platforms import current_platform
 from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine.async_llm import AsyncLLM
 
@@ -171,7 +173,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--solver-backend",
         choices=("auto", "gurobi", "highs", "search"),
-        default="auto",
+        default="gurobi",
     )
     parser.add_argument("--solver-timeout-ms", type=int, default=100)
     parser.add_argument("--min-replan-interval-steps", type=int, default=16)
@@ -341,8 +343,8 @@ def experiment_manifest(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         gpu_names = [
-            torch.cuda.get_device_name(index)
-            for index in range(torch.cuda.device_count())
+            current_platform.get_device_name(index)
+            for index in range(current_platform.device_count())
         ]
     except Exception:
         gpu_names = []

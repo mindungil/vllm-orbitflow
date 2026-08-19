@@ -72,7 +72,9 @@ TP=1/2/4 byte/hash 및 실제 pause-transaction gate와 전체 회귀가 필요�
 | --- | --- |
 | `types.py` | request profile, placement, configuration, replan reason |
 | `config.py` | connector extra configuration 해석과 활성화 판정 |
-| `planner.py` | request-wise/uniform 후보, capacity/SLO/flow 제약, Gurobi/HiGHS/search backend |
+| `planner.py` | request-wise/uniform 후보 생성과 solver-independent planning lifecycle |
+| `solver.py` | solver 입력/결과 계약, backend 선택과 fallback 정책 |
+| `solver_backends.py` | Gurobi/HiGHS/search 구현 |
 | `controller.py` | epoch, trigger, validity window, async solve lifecycle과 trace |
 | `scheduler.py` | V1 request 상태를 profile로 변환하고 placement/migration state 관리 |
 | `allocator.py` | production path와 분리된 block-allocation 모델/test helper |
@@ -231,10 +233,15 @@ aggregate한다. scheduler는 EWMA profile을 다음 placement epoch에 사용�
 CPU thread에 제출하고, 다음 scheduler step에서 compatible한 결과만 소비한다.
 request topology나 epoch가 달라진 결과는 stale로 폐기한다.
 
-planner timeout은 개별 후보마다 새로 시작하지 않고 한 번의 end-to-end deadline을
-사용한다. 일반 `auto` 설정은 Gurobi가 없으면 기존 bounded search로 fallback한다.
+planner timeout은 개별 후보나 backend마다 새로 시작하지 않고 한 번의 end-to-end
+deadline을 사용한다. solver는 OrbitFlow 내부 `SolverBackend` 계약으로 planner와
+분리했다. 기본값인 `gurobi`는 Gurobi만 실행하며 설치·라이선스 문제가 있으면 즉시
+명확하게 실패한다. fallback을 원하는 경우에만 `auto`를 선택하고, 이때 순서는
+Gurobi, HiGHS, bounded search다. 따라서 운영자가 요청하지 않은 solver 전환으로
+성능이나 실험 의미가 조용히 바뀌지 않는다.
+
 Stage 1 publication campaign은 동일 MILP를 SciPy/HiGHS로 푸는 `highs` backend와
-1,500 ms shared deadline을 명시적으로 고정한다. auditor는 optimal solve 또는
+1,500 ms shared deadline을 계속 명시적으로 고정한다. auditor는 optimal solve 또는
 MILP가 infeasible임을 증명한 뒤 적용되는 final-request liveness fallback만
 승인한다. 이 campaign은 100 ms hard-deadline 재현을 주장하지 않는다.
 

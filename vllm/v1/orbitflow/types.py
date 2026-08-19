@@ -20,7 +20,7 @@ class OrbitFlowConfig:
     profile_mismatch_ratio: float = 0.2
     max_slo_violations: int = 0
     min_replan_interval_steps: int = 1
-    solver_backend: str = "auto"
+    solver_backend: str = "gurobi"
     solver_timeout_ms: int = 20
     max_plan_steps: int = 1000
     max_prefetch_distance: int | None = None

@@ -153,7 +153,7 @@ class OrbitFlowConnectorScheduler:
                 min_replan_interval_steps=int(
                     extra_config.get("min_replan_interval_steps", 8)
                 ),
-                solver_backend=str(extra_config.get("solver_backend", "auto")),
+                solver_backend=str(extra_config.get("solver_backend", "gurobi")),
                 solver_timeout_ms=int(extra_config.get("solver_timeout_ms", 20)),
                 max_plan_steps=int(extra_config.get("max_plan_steps", 1000)),
                 max_prefetch_distance=self._default_prefetch_distance,
