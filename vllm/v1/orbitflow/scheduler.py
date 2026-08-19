@@ -170,7 +170,11 @@ class OrbitFlowConnectorScheduler:
         self._controller.close()
 
     def _provisional_dirty_block_range(
-        self, num_computed_tokens: int, num_scheduled_tokens: int
+        self,
+        *,
+        num_computed_tokens: int,
+        num_scheduled_tokens: int,
+        num_output_placeholders: int,
     ) -> tuple[int, int]:
         """Return blocks touched by the V1 step's optimistic token frontier.
 
@@ -179,9 +183,15 @@ class OrbitFlowConnectorScheduler:
         step because async V1 may consume that provisional KV before the result
         is reconciled. Rejected tails are left stale and are made unreachable by
         V1's corrected sequence length, then overwritten by later token writes.
+
+        During async scheduling, the scheduler can build this metadata before
+        the worker has reconciled the preceding output. Its placeholder count
+        bounds how far that worker-side correction can move the next write to
+        the left, so include that reconciliation window in the D2H range.
         """
+        earliest_write = max(num_computed_tokens - num_output_placeholders, 0)
         return (
-            num_computed_tokens // self._block_size,
+            earliest_write // self._block_size,
             (num_computed_tokens + num_scheduled_tokens + self._block_size - 1)
             // self._block_size,
         )
@@ -271,8 +281,9 @@ class OrbitFlowConnectorScheduler:
             },
             request_dirty_block_ranges={
                 req_id: self._provisional_dirty_block_range(
-                    request.num_computed_tokens,
-                    num_scheduled_tokens,
+                    num_computed_tokens=request.num_computed_tokens,
+                    num_scheduled_tokens=num_scheduled_tokens,
+                    num_output_placeholders=request.num_output_placeholders,
                 )
                 for req_id, num_scheduled_tokens in {
                     **{req_id: 0 for req_id in deposit_ids},

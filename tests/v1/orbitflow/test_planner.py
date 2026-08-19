@@ -187,12 +187,34 @@ def test_speculative_dirty_range_preserves_optimistic_v1_writes() -> None:
     # The V1 step starts in a partially filled block and verifies four draft
     # positions, so OrbitFlow must preserve both touched blocks before the
     # accept/reject result is known.
-    assert scheduler._provisional_dirty_block_range(31, 4) == (1, 3)
+    assert scheduler._provisional_dirty_block_range(
+        num_computed_tokens=31,
+        num_scheduled_tokens=4,
+        num_output_placeholders=0,
+    ) == (1, 3)
 
     # After V1 rejects three positions it corrects the logical frontier. The
     # next step naturally starts from that corrected position; OrbitFlow does
     # not need its own rollback state.
-    assert scheduler._provisional_dirty_block_range(32, 1) == (2, 3)
+    assert scheduler._provisional_dirty_block_range(
+        num_computed_tokens=32,
+        num_scheduled_tokens=1,
+        num_output_placeholders=0,
+    ) == (2, 3)
+
+
+def test_async_speculative_dirty_range_includes_v1_reconciliation_window() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._block_size = 16
+
+    # The scheduler has optimistically advanced to token 35 while four output
+    # positions are still unresolved. A rejection can therefore move the
+    # worker's next write back to token 31, across a block boundary.
+    assert scheduler._provisional_dirty_block_range(
+        num_computed_tokens=35,
+        num_scheduled_tokens=4,
+        num_output_placeholders=4,
+    ) == (1, 3)
 
 
 def test_planner_uses_request_wise_placements() -> None:

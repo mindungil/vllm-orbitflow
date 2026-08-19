@@ -50,9 +50,11 @@ owner of speculative slot reservation, accept/reject reconciliation, and KV
 block lifetime. OrbitFlow copies every block touched by the optimistic V1
 frontier; bytes for rejected token positions may remain in the final partial
 block, but V1's corrected sequence length makes them unreachable and later
-token writes overwrite them. With async `ngram_gpu`, the same in-flight fence
-used for ordinary async scheduling prevents migration, detach, or block reuse
-until V1 has reconciled the speculative result.
+token writes overwrite them. With async `ngram_gpu`, the outstanding V1 output
+placeholder count widens the dirty range to include positions where reject
+reconciliation can move a subsequent write. The same in-flight fence used for
+ordinary async scheduling prevents migration, detach, or block reuse until V1
+has reconciled the speculative result.
 Residence changes use a two-step protocol: demoted layers are deposited and
 synchronized first, every tensor-parallel worker acknowledges completion,
 then the scheduler atomically rewrites block ownership and the worker loads
