@@ -226,8 +226,8 @@ The paired raw files `stage1-tp4-baseline.json` and
 output tokens. Both manifests report a clean tracked tree and zero untracked
 files. All four OrbitFlow output hashes exactly match the TP=4 stock control.
 
-The OrbitFlow run used a 1 GiB planner budget, four staging banks, transfer
-validation, and live residence migration. H2D and D2H were executed on TP
+The OrbitFlow run used a 1 GiB planner budget, the legacy four-bank staging
+implementation, transfer validation, and live residence migration. H2D and D2H were executed on TP
 ranks 0--3; all four ranks completed demotion deposits and later force-loaded
 promoted layers before the scheduler advanced migration state. No rank raised
 a validation error. This closes the paper's TP=4 correctness gate; validation

@@ -14,7 +14,6 @@ def main() -> None:
             "cpu_bytes_to_use": 8 << 30,
             "eviction_policy": "lru",
             "num_resident_layers": 8,
-            "num_staging_banks": 3,
             "prefetch_distance": 2,
             "tbt_slo_ms": 100.0,
             "layer_compute_ms": 0.1,

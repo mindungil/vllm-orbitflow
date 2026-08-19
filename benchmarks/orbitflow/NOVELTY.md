@@ -77,7 +77,8 @@ long-context KV offload or multi-tier orchestration.
 The exact-vLLM-v0.25.1 port is an engineering/system realization, not evidence
 of prior research priority. Its port-specific contributions are:
 
-- per-layer HMA cache groups with request-disjoint shared staging banks;
+- per-layer HMA cache groups with request-disjoint assignments in one shared
+  staging pool;
 - a pre-KV-update load barrier and deposit-safe live residence migration;
 - vLLM `swap_blocks_batch` reuse, issuing the contiguous request runs for each
   layer in one `cuMemcpyBatchAsync`-capable submission with pooled pinned

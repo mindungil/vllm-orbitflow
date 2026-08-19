@@ -118,7 +118,6 @@ def parse_args() -> argparse.Namespace:
             "residence choice for every request (diagnostic/ablation only)."
         ),
     )
-    parser.add_argument("--num-staging-banks", type=int, default=3)
     parser.add_argument("--num-staging-blocks", type=int)
     parser.add_argument("--prefetch-distance", type=int, default=2)
     parser.add_argument(
@@ -427,7 +426,6 @@ def connector_config(args: argparse.Namespace) -> KVTransferConfig | None:
     extra: dict[str, Any] = {
         "cpu_cache_bytes": int(args.cpu_cache_gb * (1 << 30)),
         "num_resident_layers": args.num_resident_layers,
-        "num_staging_banks": args.num_staging_banks,
         "prefetch_distance": args.prefetch_distance,
         "tbt_slo_ms": args.tbt_slo_ms,
         "max_slo_violations": args.max_slo_violations,

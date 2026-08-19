@@ -82,21 +82,13 @@ class OrbitFlowConnectorScheduler:
         if coordinator_spec is None:
             raise ValueError("OrbitFlow requires a KV cache coordinator spec")
         coordinator_config = coordinator_spec.config
-        self._num_staging_banks = int(coordinator_config["num_staging_banks"])
         self._initial_gpu_layers = tuple(
             range(int(coordinator_config["num_resident_layers"]))
         )
-        self._default_prefetch_distance = min(
-            int(extra_config.get("prefetch_distance", 2)),
-            self._num_staging_banks - 1,
-        )
-        base, remainder = divmod(
-            int(coordinator_config["num_staging_blocks"]),
-            self._num_staging_banks,
-        )
-        self._staging_capacity_by_bank = tuple(
-            base + int(bank < remainder) for bank in range(self._num_staging_banks)
-        )
+        self._default_prefetch_distance = int(extra_config.get("prefetch_distance", 2))
+        if self._default_prefetch_distance < 0:
+            raise ValueError("prefetch_distance must be non-negative")
+        self._staging_capacity_blocks = int(coordinator_config["num_staging_blocks"])
         self._resident_capacity_blocks = kv_cache_config.num_blocks - int(
             coordinator_config["num_staging_blocks"]
         )
@@ -1092,17 +1084,29 @@ class OrbitFlowConnectorScheduler:
                     request.prefetch_distance,
                 )
             )
-            if not 0 <= prefetch_distance < self._num_staging_banks:
-                raise ValueError(
-                    "orbitflow_prefetch_distance must be non-negative and "
-                    "smaller than num_staging_banks"
-                )
+            if prefetch_distance < 0:
+                raise ValueError("orbitflow_prefetch_distance must be non-negative")
             if len(set(gpu_layers)) != len(gpu_layers) or any(
                 layer < 0 or layer >= self._num_layers for layer in gpu_layers
             ):
                 raise ValueError(
                     "orbitflow_resident_layers must contain unique valid layer indices"
                 )
+            offloaded_layers = tuple(
+                layer for layer in range(self._num_layers) if layer not in gpu_layers
+            )
+            for previous, target in zip(
+                offloaded_layers, offloaded_layers[1:], strict=False
+            ):
+                trigger = max(0, target - prefetch_distance)
+                if trigger <= previous:
+                    raise ValueError(
+                        "offloaded layer prefetches overlap in the shared staging "
+                        "pool; consecutive offloaded layers must be more than "
+                        "orbitflow_prefetch_distance apart "
+                        f"(layers={previous},{target}, "
+                        f"distance={prefetch_distance})"
+                    )
             bytes_per_layer = request.gpu_bytes // max(request.num_gpu_layers, 1)
             requests.append(
                 RequestPlacement(
@@ -1134,7 +1138,7 @@ class OrbitFlowConnectorScheduler:
 
     def _enforce_physical_capacity(self, placement: BatchPlacement) -> BatchPlacement:
         resident_used = 0
-        staging_used = [0] * self._num_staging_banks
+        staging_used = 0
         paused = list(placement.paused_request_ids)
         deferred = list(placement.admission_deferred_request_ids)
         already_paused = set((*paused, *deferred))
@@ -1147,14 +1151,11 @@ class OrbitFlowConnectorScheduler:
                 (tracked.num_tokens + self._block_size - 1) // self._block_size,
             )
             resident_need = num_blocks * request.num_gpu_layers
-            offloaded_banks = {
-                layer % self._num_staging_banks
-                for layer in range(self._num_layers)
-                if layer not in request.gpu_layers
-            }
-            impossible = resident_need > self._resident_capacity_blocks or any(
-                num_blocks > self._staging_capacity_by_bank[bank]
-                for bank in offloaded_banks
+            uses_staging = request.num_gpu_layers < self._num_layers
+            staging_need = num_blocks if uses_staging else 0
+            impossible = (
+                resident_need > self._resident_capacity_blocks
+                or staging_need > self._staging_capacity_blocks
             )
             if impossible:
                 raise MemoryError(
@@ -1165,15 +1166,12 @@ class OrbitFlowConnectorScheduler:
                     f"resident_layers={request.num_gpu_layers}, "
                     f"resident_need={resident_need}, "
                     f"resident_capacity={self._resident_capacity_blocks}, "
-                    f"staging_capacity_by_bank={self._staging_capacity_by_bank})"
+                    f"staging_need={staging_need}, "
+                    f"staging_capacity={self._staging_capacity_blocks})"
                 )
             fits = (
                 resident_used + resident_need <= self._resident_capacity_blocks
-                and all(
-                    staging_used[bank] + num_blocks
-                    <= self._staging_capacity_by_bank[bank]
-                    for bank in offloaded_banks
-                )
+                and staging_used + staging_need <= self._staging_capacity_blocks
             )
             if request.request_id in already_paused or not fits:
                 if request.request_id not in already_paused:
@@ -1184,8 +1182,7 @@ class OrbitFlowConnectorScheduler:
                     already_paused.add(request.request_id)
                 continue
             resident_used += resident_need
-            for bank in offloaded_banks:
-                staging_used[bank] += num_blocks
+            staging_used += staging_need
         return BatchPlacement(
             epoch=placement.epoch,
             created_at_step=placement.created_at_step,

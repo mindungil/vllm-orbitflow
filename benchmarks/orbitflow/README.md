@@ -13,7 +13,7 @@ COMMON="--model NousResearch/Meta-Llama-3.1-8B-Instruct \
   --prompt-pattern varied --prompt-lengths 8192,16384,32768 \
   --num-prompts 6 --output-len 128 \
   --max-model-len 65536 --num-resident-layers 16 \
-  --num-staging-banks 4 --prefetch-distance 3 \
+  --prefetch-distance 3 \
   --gpu-capacity-gb 8 --cpu-cache-gb 64"
 
 tools/orbitflow/run_with_nvidia_userspace.sh .venv/bin/python \

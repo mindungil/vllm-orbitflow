@@ -23,15 +23,12 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
         *args,
         num_resident_groups: int,
         num_staging_blocks: int,
-        num_staging_banks: int,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._num_resident = num_resident_groups
         self._request_resident_groups: dict[str, frozenset[int]] = {}
-        self.staging = OrbitFlowStagingBlockManager(
-            self.block_pool, num_staging_blocks, num_staging_banks
-        )
+        self.staging = OrbitFlowStagingBlockManager(self.block_pool, num_staging_blocks)
 
     def set_request_resident_groups(
         self, request_id: str, resident_groups: frozenset[int]
@@ -69,22 +66,15 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
             raise ValueError("resident group index is out of range")
 
         for request_id, resident_groups in targets.items():
-            used_banks = {
-                group % self.staging.num_banks
-                for group in range(num_groups)
-                if group not in resident_groups
-            }
-            for bank in range(self.staging.num_banks):
-                if bank not in used_banks:
-                    self.staging.release_bank(request_id, bank)
+            if len(resident_groups) == num_groups:
+                self.staging.release(request_id)
 
         for request_id, resident_groups in targets.items():
             for group in sorted(current[request_id] - resident_groups):
                 manager = self.single_type_managers[group]
                 old_blocks = manager.pop_blocks_for_free(request_id)
                 required = len(old_blocks)
-                bank = group % self.staging.num_banks
-                virtual = self.staging.as_virtual_blocks(request_id, required, bank)
+                virtual = self.staging.as_virtual_blocks(request_id, required)
                 manager.req_to_blocks[request_id] = virtual
                 manager.num_cached_block[request_id] = 0
                 self.block_pool.free_blocks(reversed(old_blocks))
@@ -149,7 +139,7 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
         num_encoder_tokens: int = 0,
     ) -> tuple[list[KVCacheBlock], ...]:
         allocated: list[list[KVCacheBlock]] = []
-        staging_blocks_by_bank: dict[int, list[KVCacheBlock]] = {}
+        staging_blocks: list[KVCacheBlock] | None = None
         resident_groups = self._resident_groups(request_id)
         for group, manager in enumerate(self.single_type_managers):
             if group in resident_groups:
@@ -161,13 +151,8 @@ class OrbitFlowKVCacheCoordinator(KVCacheCoordinatorNoPrefixCache):
                 continue
             required = cdiv(num_tokens, manager.block_size)
             current = manager.req_to_blocks[request_id]
-            bank = group % self.staging.num_banks
-            staging_blocks = staging_blocks_by_bank.get(bank)
             if staging_blocks is None:
-                staging_blocks = self.staging.as_virtual_blocks(
-                    request_id, required, bank
-                )
-                staging_blocks_by_bank[bank] = staging_blocks
+                staging_blocks = self.staging.as_virtual_blocks(request_id, required)
             new_blocks = staging_blocks[len(current) : required]
             current.extend(new_blocks)
             manager.num_cached_block[request_id] = 0
@@ -252,5 +237,4 @@ def create_kv_cache_coordinator(
         metrics_collector,
         num_resident_groups=int(coordinator_config["num_resident_layers"]),
         num_staging_blocks=num_staging_blocks,
-        num_staging_banks=int(coordinator_config["num_staging_banks"]),
     )

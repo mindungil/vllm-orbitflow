@@ -53,7 +53,9 @@ class OrbitFlowPlanner:
                 step=step,
                 reason=reason,
                 all_cpu=True,
-                prefetch_distance=1,
+                # Every layer is offloaded, so one shared staging assignment
+                # must be loaded only after the previous layer has consumed it.
+                prefetch_distance=0,
                 protected_request_ids=protected_request_ids,
             )
         if policy == "flexgen":

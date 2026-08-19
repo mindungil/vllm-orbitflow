@@ -14,14 +14,13 @@ from vllm.v1.orbitflow.coordinator import OrbitFlowKVCacheCoordinator
 
 
 def _coordinator_spec(
-    *, staging_blocks: int = 9, resident_groups: int = 1, staging_banks: int = 3
+    *, staging_blocks: int = 9, resident_groups: int = 1
 ) -> KVCacheCoordinatorSpec:
     return KVCacheCoordinatorSpec(
         factory="vllm.v1.orbitflow.coordinator.create_kv_cache_coordinator",
         config={
             "num_staging_blocks": staging_blocks,
             "num_resident_layers": resident_groups,
-            "num_staging_banks": staging_banks,
         },
     )
 
@@ -63,10 +62,10 @@ def test_offloaded_groups_reuse_staging_ids():
     blocks = coordinator.allocate_new_blocks("r", 32, 32)
 
     assert len(blocks[0]) == 2
-    assert [b.block_id for b in blocks[1]] != [b.block_id for b in blocks[2]]
+    assert [b.block_id for b in blocks[1]] == [b.block_id for b in blocks[2]]
     assert [b.block_id for b in blocks[1]] == [b.block_id for b in blocks[4]]
     assert {b.block_id for b in blocks[0]}.isdisjoint({b.block_id for b in blocks[1]})
-    assert coordinator.get_allocation_counts("r") == (2, 6)
+    assert coordinator.get_allocation_counts("r") == (2, 2)
 
 
 def test_allocation_count_uses_v0251_coordinator_contract():
@@ -127,7 +126,7 @@ def test_residence_migration_rewrites_physical_ownership():
     assert old_layer0 != after[0][0].block_id
 
 
-def test_migration_releases_unused_staging_bank():
+def test_migration_releases_unused_staging_assignment():
     coordinator = _coordinator()
     coordinator.set_request_resident_groups("r", frozenset({0, 2, 3, 4}))
     coordinator.allocate_new_blocks("r", 16, 16)

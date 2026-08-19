@@ -101,22 +101,22 @@ class OrbitFlowConnector(
         num_blocks: int,
     ) -> KVCacheCoordinatorSpec | None:
         extra_config = get_orbitflow_extra_config(vllm_config)
-        prefetch_distance = int(extra_config.get("prefetch_distance", 2))
-        num_staging_banks = int(
-            extra_config.get("num_staging_banks", prefetch_distance + 1)
-        )
-        if num_staging_banks < prefetch_distance + 1:
-            raise ValueError("num_staging_banks must be at least prefetch_distance + 1")
+        if "num_staging_banks" in extra_config:
+            raise ValueError(
+                "num_staging_banks was removed; OrbitFlow now uses one shared "
+                "staging pool"
+            )
         num_layers = len(kv_cache_groups)
         num_resident_layers = int(extra_config.get("num_resident_layers", num_layers))
+        if not 0 <= num_resident_layers <= num_layers:
+            raise ValueError(
+                "num_resident_layers must be between zero and the model layer count"
+            )
         requested_config = extra_config.get("num_staging_blocks")
         if requested_config is None:
             if num_resident_layers < num_layers:
-                physical_groups = num_resident_layers + num_staging_banks
-                requested = max(
-                    num_staging_banks,
-                    num_blocks * num_staging_banks // physical_groups,
-                )
+                physical_groups = num_resident_layers + 1
+                requested = max(1, num_blocks // physical_groups)
                 requested = min(requested, num_blocks - 1)
             else:
                 requested = 0
@@ -128,18 +128,11 @@ class OrbitFlowConnector(
             raise ValueError(
                 "num_staging_blocks must be smaller than the GPU KV block count"
             )
-        if requested and requested < num_staging_banks:
-            raise ValueError("num_staging_blocks must be at least num_staging_banks")
-        if not 0 <= num_resident_layers <= num_layers:
-            raise ValueError(
-                "num_resident_layers must be between zero and the model layer count"
-            )
         return KVCacheCoordinatorSpec(
             factory="vllm.v1.orbitflow.coordinator.create_kv_cache_coordinator",
             config={
                 "num_staging_blocks": requested,
                 "num_resident_layers": num_resident_layers,
-                "num_staging_banks": num_staging_banks,
             },
         )
 

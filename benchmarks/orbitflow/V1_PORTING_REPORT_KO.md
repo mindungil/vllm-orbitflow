@@ -34,7 +34,7 @@ EngineCore output 경로를 실제로 통과한다.
 - runtime compute/transfer profile feedback과 비동기 re-planning
 - 새 요청 admission deferral과 migration 중 KV-preserving hold
 - demotion deposit과 promotion restore를 포함한 live migration
-- layer-wise H2D/D2H overlap과 staging-bank 재사용
+- layer-wise H2D/D2H overlap과 단일 staging pool 재사용
 - 실제 output FIFO backlog를 planner slack으로 사용하는 Token Deposit
 - 실행 중 victim의 full-KV deposit, GPU block 반환, 무재계산 resume
 - generation 완료 시 Token Deposit 잔여 FIFO의 final burst
@@ -78,7 +78,7 @@ TP=1/2/4 byte/hash 및 실제 pause-transaction gate와 전체 회귀가 필요�
 | `controller.py` | epoch, trigger, validity window, async solve lifecycle과 trace |
 | `scheduler.py` | V1 request 상태를 profile로 변환하고 placement/migration state 관리 |
 | `allocator.py` | production path와 분리된 block-allocation 모델/test helper |
-| `block_manager.py` | staging bank의 physical block 재사용과 request 간 alias 방지 |
+| `block_manager.py` | 단일 staging pool의 physical block 재사용과 request 간 alias 방지 |
 | `runtime.py` | request별 layer prefetch, wait, save action 생성 |
 | `layer_store.py` | H2D/D2H, pinned backing, NVMe, byte validation, transfer lifetime |
 | `profiler.py` | CUDA event 기반 compute/H2D/D2H 측정 |
@@ -103,7 +103,7 @@ extension point만 추가했다.
 - `vllm/v1/orbitflow/coordinator.py`
 
 앞의 네 core 파일은 custom group/coordinator factory와 group 재배치라는 일반
-계약만 가진다. 레이어별 residence, staging bank 수와 partition 계산, 실제
+계약만 가진다. 레이어별 residence, 단일 staging partition 계산, 실제
 staging allocator는 OrbitFlow 모듈에 남긴다. 따라서 일반 V1 경로는 custom
 coordinator가 없으면 기존 coordinator를 그대로 사용한다.
 
@@ -113,10 +113,10 @@ coordinator가 없으면 기존 coordinator를 그대로 사용한다.
 layer별 HMA KV group을 만들고 다음 두 종류의 block을 함께 관리한다.
 
 - resident layer: V1 shared block pool에서 받은 영구 physical block
-- offloaded layer: staging bank가 제공하는 재사용 가능 virtual block
+- offloaded layer: 단일 staging pool이 제공하는 재사용 가능 virtual block
 
 durable KV는 CPU arena에 있고 staging block은 현재 layer compute를 위한
-일시적인 GPU window다. 같은 bank의 physical ID는 서로 다른 layer에서
+일시적인 GPU window다. 같은 staging physical ID는 서로 다른 layer에서
 재사용할 수 있지만 같은 layer의 동시 request끼리는 겹칠 수 없다.
 
 allocator는 세 수준에서 용량을 검사한다.

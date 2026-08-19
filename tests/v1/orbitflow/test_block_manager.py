@@ -35,9 +35,9 @@ def test_staging_release_reuses_physical_blocks():
     assert set(old.block_ids) == set(new.block_ids)
 
 
-def test_ring_banks_are_disjoint_and_reused_by_bank():
-    manager = OrbitFlowStagingBlockManager(_pool(20), 9, num_banks=3)
-    bank0 = manager.assign("a", 2, bank=0)
-    bank1 = manager.assign("a", 2, bank=1)
-    assert set(bank0.block_ids).isdisjoint(bank1.block_ids)
-    assert manager.assign("a", 2, bank=0) == bank0
+def test_all_offloaded_layers_share_one_request_assignment():
+    manager = OrbitFlowStagingBlockManager(_pool(20), 9)
+    assignment = manager.assign("a", 2)
+
+    assert manager.assign("a", 2) == assignment
+    assert manager.as_virtual_blocks("a", 2)[0].block_id == assignment.block_ids[0]

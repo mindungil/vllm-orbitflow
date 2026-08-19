@@ -9,7 +9,7 @@ and separates tested behavior from unsupported combinations.
 
 | Paper mechanism | vLLM V1 realization | Verification | Status |
 | --- | --- | --- | --- |
-| Per-request layer residence | One HMA KV group per attention layer, request-specific resident sets, and request-disjoint staging banks in `OrbitFlowKVCacheCoordinator` and `OrbitFlowStagingBlockManager` | planner, block-manager, scheduler tests; forced-offload GPU runs | Complete |
+| Per-request layer residence | One HMA KV group per attention layer, request-specific resident sets, and request-disjoint assignments in one shared staging pool in `OrbitFlowKVCacheCoordinator` and `OrbitFlowStagingBlockManager` | planner, block-manager, scheduler tests; forced-offload GPU runs | Complete |
 | Request-wise prefetch distance | `OrbitFlowPlanner` chooses a candidate distance per request; `OrbitFlowLayerPipeline` triggers each load at `target_layer - distance` | request-wise runtime tests and 8K/16K/32K ablation | Complete |
 | Batch-uniform ablation | `uniform_prefetch_distance` constrains all offloaded requests to one distance in the Gurobi, HiGHS, and search backends | planner tests and three repeated long-context runs | Complete |
 | SLO-aware placement constraints | Candidate transfer/compute timing, Token Deposit slack, lower/upper flow bounds, GPU budget, and TBT feasibility are encoded in `planner.py` | planner unit tests and heterogeneous-SLO runs | Complete |
@@ -45,7 +45,7 @@ and separates tested behavior from unsupported combinations.
   would imply cross-request completed-prefix reuse that this mechanism does not
   provide.
 - A resident layer occupies request-owned blocks from the shared HMA block
-  pool, while an offloaded layer reuses a staging bank. Consequently an
+  pool, while offloaded layers reuse one request's shared staging assignment. Consequently an
   all-resident OrbitFlow layout has a different physical-capacity envelope
   from stock vLLM's all-layers-per-block layout. This is a layout tradeoff, not
   evidence that full-resident OrbitFlow equals stock capacity.

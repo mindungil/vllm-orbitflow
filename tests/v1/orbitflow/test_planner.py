@@ -94,7 +94,6 @@ def test_connector_owns_kv_layout_and_coordinator_policy() -> None:
             kv_connector="OrbitFlowConnector",
             kv_connector_extra_config={
                 "prefetch_distance": 1,
-                "num_staging_banks": 2,
                 "num_resident_layers": 1,
                 "num_staging_blocks": 8,
             },
@@ -116,8 +115,28 @@ def test_connector_owns_kv_layout_and_coordinator_policy() -> None:
     assert coordinator_spec.config == {
         "num_staging_blocks": 8,
         "num_resident_layers": 1,
-        "num_staging_banks": 2,
     }
+
+
+def test_connector_rejects_removed_staging_bank_setting() -> None:
+    layer_spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={"num_staging_banks": 2},
+        )
+    )
+    groups = [KVCacheGroupSpec(["layer.0"], layer_spec)]
+
+    with pytest.raises(ValueError, match="one shared staging pool"):
+        OrbitFlowConnector.get_kv_cache_coordinator_spec(
+            vllm_config, groups, num_blocks=32
+        )
 
 
 def test_solver_backend_defaults_and_auto_order() -> None:
@@ -241,7 +260,6 @@ def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
             config={
                 "num_staging_blocks": 2,
                 "num_resident_layers": 1,
-                "num_staging_banks": 2,
             },
         ),
     )
@@ -252,7 +270,6 @@ def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
             kv_connector="OrbitFlowConnector",
             kv_connector_extra_config={
                 "async_planning": False,
-                "num_staging_banks": 2,
                 "prefetch_distance": 1,
             },
         ),
@@ -1303,6 +1320,31 @@ def test_request_arriving_during_step_gets_initial_residence() -> None:
     assert scheduler._locked_gpu_layers["late"] == (0, 1)
 
 
+def test_shared_staging_rejects_overlapping_manual_prefetches() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._requests = {}
+    scheduler._num_layers = 8
+    placement = BatchPlacement(
+        epoch=1,
+        created_at_step=0,
+        expires_at_step=1,
+        reason=PlacementReason.INITIAL,
+        requests=(
+            RequestPlacement(
+                request_id="request",
+                gpu_layers=(0, 1, 2, 5, 6, 7),
+                predicted_tbt_ms=1.0,
+                gpu_bytes=100,
+                violates_slo=False,
+                prefetch_distance=2,
+            ),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="prefetches overlap"):
+        scheduler._physical_placement(placement)
+
+
 def test_config_rejects_invalid_capacity() -> None:
     with pytest.raises(ValueError, match="gpu_capacity_bytes"):
         OrbitFlowConfig(num_layers=4, gpu_capacity_bytes=-1)
@@ -1609,7 +1651,7 @@ def test_deepspeed_policy_keeps_no_permanent_kv_layers() -> None:
 
     request = placement.for_request("request")
     assert request.gpu_layers == ()
-    assert request.prefetch_distance == 1
+    assert request.prefetch_distance == 0
     assert not placement.paused_request_ids
 
 

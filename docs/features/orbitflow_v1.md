@@ -1,7 +1,7 @@
 # OrbitFlow on the V1 engine
 
 OrbitFlow is available as a V1 KV connector. It computes request-wise layer
-residence under a GPU KV budget, reuses a small ring of physical GPU staging
+residence under a GPU KV budget, reuses one shared pool of physical GPU staging
 blocks across offloaded layers, and fences asynchronous CPU-to-GPU transfers
 at attention-layer boundaries.
 
@@ -14,7 +14,6 @@ vllm serve Qwen/Qwen2.5-0.5B-Instruct \
     "kv_connector_extra_config":{
       "cpu_cache_bytes":8589934592,
       "num_resident_layers":8,
-      "num_staging_banks":3,
       "prefetch_distance":2,
       "solver_backend":"auto",
       "solver_timeout_ms":20,
@@ -32,7 +31,7 @@ The V1 port reuses HMA KV cache layouts, the shared V1 block pool, and the
 connector lifecycle. Full-attention layers are split into separate HMA cache
 groups so that each request can have a different resident layer set. Resident
 groups own normal block-pool pages. Offloaded groups map to request-disjoint
-pages in a shared staging ring, with pinned CPU tensors as the durable backing
+pages in one shared staging pool, with pinned CPU tensors as the durable backing
 store. OrbitFlow owns these layer transfers directly: the generic V1
 offloading job tracker cannot be used because it assumes block IDs are unique
 across groups, while OrbitFlow deliberately reuses staging IDs across layers.
@@ -121,7 +120,7 @@ equivalent replacement for pinned CPU memory.
 Useful connector settings:
 
 - `num_resident_layers`: physical layers with dedicated KV pages;
-- `num_staging_banks`: ring banks reserved for offloaded layers;
+- `num_staging_blocks`: total pages in the shared staging pool;
 - `prefetch_distance`: number of layers to prefetch ahead;
 - `uniform_prefetch_distance`: force one distance across offloaded requests
   for the paper's uniform-distance ablation;
@@ -131,7 +130,7 @@ Useful connector settings:
 - `token_deposit_slo_ratio`: multiplier applied to the requested emission
   interval (default `1.0`; use `2.5` to reproduce the original harness);
 - `validate_transfers`: debug-only byte-for-byte validation of the completed
-  H2D prefix and each layer-local D2H save before its shared staging bank is
+  H2D prefix and each layer-local D2H save before its shared staging space is
   reused; it synchronizes and scales with the number of blocks;
 - `coalesce_transfers`: merge adjacent pages into DMA runs (default `true`);
 - `solver_backend`: `auto`, `gurobi`, `highs`, or bounded-search fallback;
