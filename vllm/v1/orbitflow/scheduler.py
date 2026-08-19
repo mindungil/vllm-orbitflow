@@ -634,10 +634,13 @@ class OrbitFlowConnectorScheduler:
         waiting = [
             request
             for request in requests
+            # A RUNNING request without registered blocks is one V1 preempted
+            # and has not rescheduled yet. It is absent from ``active``, so
+            # excluding it here would make it invisible to the planner and the
+            # engine would schedule empty batches forever.
             if request.request_id not in self._cpu_paused_request_ids
             and request.request_id not in self._request_block_ids
             and request.request_id not in self._pause_depositing_request_ids
-            and request.status != RequestStatus.RUNNING
             and not RequestStatus.is_finished(request.status)
         ]
         return [*active, *resumable[:slots], *waiting[: max(slots - len(resumable), 0)]]
