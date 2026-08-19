@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -41,6 +42,7 @@ from vllm.v1.orbitflow.runtime import (
     OrbitFlowLayerPipeline,
 )
 from vllm.v1.orbitflow.scheduler import OrbitFlowConnectorScheduler
+from vllm.v1.orbitflow.types import BatchPlacement
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -227,7 +229,30 @@ class OrbitFlowConnector(
             self._layer_pipeline is not None
             and self._connector_metadata.placement is not None
         ):
-            self._layer_pipeline.begin_batch(self._connector_metadata.placement)
+            # The pipeline must never trigger a transfer for a request the
+            # layer store has no block mapping for. A placement can still list
+            # an admission-deferred or paused request after the scheduler
+            # dropped it from request_block_ids.
+            self._layer_pipeline.begin_batch(
+                self._backed_placement(
+                    self._connector_metadata.placement,
+                    self._connector_metadata.request_block_ids,
+                )
+            )
+
+    @staticmethod
+    def _backed_placement(
+        placement: BatchPlacement,
+        request_block_ids: dict[str, tuple[list[int], ...]] | None,
+    ) -> BatchPlacement:
+        """Restrict a placement to requests with registered GPU blocks."""
+        backed = request_block_ids or {}
+        requests = tuple(
+            request for request in placement.requests if request.request_id in backed
+        )
+        if len(requests) == len(placement.requests):
+            return placement
+        return replace(placement, requests=requests)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self._layer_store is not None:
