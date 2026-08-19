@@ -9,16 +9,24 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVCachePlacementPlan,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
     SupportsHMA,
+    SupportsKVCacheReconfiguration,
 )
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheCoordinatorSpec,
+    KVCacheGroupSpec,
+    KVCacheSpec,
+)
 from vllm.v1.orbitflow.config import get_orbitflow_extra_config
 from vllm.v1.orbitflow.layer_store import OrbitFlowLayerStore
 from vllm.v1.orbitflow.metadata import (
@@ -34,7 +42,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 
-class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
+class OrbitFlowConnector(
+    KVConnectorBase_V1, SupportsHMA, SupportsKVCacheReconfiguration
+):
     """Layer-wise V1 connector for OrbitFlow's reusable staging pages."""
 
     # These proposers use only the target model's KV cache. V1 remains the
@@ -43,6 +53,90 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
     # pages. Model-based proposers add draft attention/KV topology and need a
     # separate layer-placement implementation before they can be enabled.
     _SUPPORTED_SPECULATIVE_METHODS = frozenset({"ngram", "ngram_gpu"})
+
+    @classmethod
+    def customize_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec] | None:
+        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            raise ValueError(
+                "OrbitFlow requires the hybrid KV cache manager because each "
+                "attention layer needs an independent block table."
+            )
+        unsupported = [
+            name
+            for name, layer_spec in kv_cache_spec.items()
+            if not isinstance(layer_spec, FullAttentionSpec)
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "OrbitFlow currently supports dense full-attention layers only; "
+                f"unsupported layers: {unsupported}"
+            )
+        return [
+            KVCacheGroupSpec(layer_names=[name], kv_cache_spec=layer_spec)
+            for name, layer_spec in kv_cache_spec.items()
+        ]
+
+    @classmethod
+    def use_packed_kv_cache(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroupSpec],
+    ) -> bool | None:
+        return len(kv_cache_groups) > 1
+
+    @classmethod
+    def get_kv_cache_coordinator_spec(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_groups: list[KVCacheGroupSpec],
+        num_blocks: int,
+    ) -> KVCacheCoordinatorSpec | None:
+        extra_config = get_orbitflow_extra_config(vllm_config)
+        prefetch_distance = int(extra_config.get("prefetch_distance", 2))
+        num_staging_banks = int(
+            extra_config.get("num_staging_banks", prefetch_distance + 1)
+        )
+        if num_staging_banks < prefetch_distance + 1:
+            raise ValueError("num_staging_banks must be at least prefetch_distance + 1")
+        num_layers = len(kv_cache_groups)
+        num_resident_layers = int(extra_config.get("num_resident_layers", num_layers))
+        requested_config = extra_config.get("num_staging_blocks")
+        if requested_config is None:
+            if num_resident_layers < num_layers:
+                physical_groups = num_resident_layers + num_staging_banks
+                requested = max(
+                    num_staging_banks,
+                    num_blocks * num_staging_banks // physical_groups,
+                )
+                requested = min(requested, num_blocks - 1)
+            else:
+                requested = 0
+        else:
+            requested = int(requested_config)
+        if requested < 0:
+            raise ValueError("num_staging_blocks must be non-negative")
+        if requested >= num_blocks:
+            raise ValueError(
+                "num_staging_blocks must be smaller than the GPU KV block count"
+            )
+        if requested and requested < num_staging_banks:
+            raise ValueError("num_staging_blocks must be at least num_staging_banks")
+        if not 0 <= num_resident_layers <= num_layers:
+            raise ValueError(
+                "num_resident_layers must be between zero and the model layer count"
+            )
+        return KVCacheCoordinatorSpec(
+            factory="vllm.v1.orbitflow.coordinator.create_kv_cache_coordinator",
+            config={
+                "num_staging_blocks": requested,
+                "num_resident_layers": num_resident_layers,
+                "num_staging_banks": num_staging_banks,
+            },
+        )
 
     @property
     def load_before_kv_update(self) -> bool:
@@ -199,11 +293,22 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
 
     # Scheduler side.
 
-    def prepare_orbitflow_placement(self, requests, step):
+    def prepare_kv_cache_placement(self, requests, step):
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.prepare_requests(list(requests), step)
+        placement = self.connector_scheduler.prepare_requests(list(requests), step)
+        return KVCachePlacementPlan(
+            held_request_ids=frozenset(
+                (
+                    *placement.paused_request_ids,
+                    *placement.admission_deferred_request_ids,
+                )
+            ),
+            resident_groups={
+                request.request_id: request.gpu_layers for request in placement.requests
+            },
+        )
 
-    def take_ready_orbitflow_migrations(
+    def take_ready_kv_cache_migrations(
         self, available_blocks=None, in_flight_request_ids=frozenset()
     ):
         assert self.connector_scheduler is not None
@@ -211,47 +316,54 @@ class OrbitFlowConnector(KVConnectorBase_V1, SupportsHMA):
             available_blocks, in_flight_request_ids
         )
 
-    def take_fenced_orbitflow_migration_request_ids(self):
+    def take_fenced_kv_cache_request_ids(self):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_fenced_migration_request_ids()
 
-    def update_orbitflow_migrated_block_ids(self, request_block_ids):
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.update_migrated_block_ids(request_block_ids)
-
-    def is_orbitflow_pause_detach(self, request_id):
+    def is_kv_cache_detach(self, request_id):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.is_pause_detach(request_id)
 
-    def mark_orbitflow_pause_detached(self, request_ids):
+    def mark_kv_cache_detached(self, request_ids):
         assert self.connector_scheduler is not None
         self.connector_scheduler.mark_pause_detached(request_ids)
 
-    def take_orbitflow_resume_requests(self):
+    def take_kv_cache_resume_requests(self):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_resume_requests()
 
-    def mark_orbitflow_resume_allocated(self, allocated_blocks):
+    def mark_kv_cache_resume_allocated(self, allocated_blocks):
         assert self.connector_scheduler is not None
         self.connector_scheduler.mark_resume_allocated(allocated_blocks)
 
-    def rollback_orbitflow_resume_allocation(self, request_id, reason):
+    def rollback_kv_cache_resume_allocation(self, request_id, reason):
         assert self.connector_scheduler is not None
         self.connector_scheduler.rollback_resume_allocation(request_id, reason)
 
-    def cancel_orbitflow_resume_allocation(self, request_id, reason):
+    def cancel_kv_cache_resume_allocation(self, request_id, reason):
         assert self.connector_scheduler is not None
         self.connector_scheduler.cancel_resume_allocation(request_id, reason)
 
-    def take_completed_orbitflow_resumes(self):
+    def take_completed_kv_cache_resumes(self):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_completed_resumes()
 
-    def sync_orbitflow_block_ids(self, request_block_ids):
+    def sync_kv_cache_block_ids(self, request_block_ids):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_migrated_block_ids(request_block_ids)
 
-    def update_orbitflow_token_deposits(self, token_counts):
+    def create_output_pacing_policy(self):
+        extra_config = get_orbitflow_extra_config(self._vllm_config)
+        if not bool(extra_config.get("enable_token_deposit", False)):
+            return None
+        from vllm.v1.orbitflow.token_deposit import OrbitFlowTokenDeposit
+
+        return OrbitFlowTokenDeposit(
+            slo_ratio=float(extra_config.get("token_deposit_slo_ratio", 1.0)),
+            default_tbt_slo_ms=float(extra_config.get("tbt_slo_ms", 100.0)),
+        )
+
+    def update_output_pacing_backlog(self, token_counts):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_token_deposits(token_counts)
 

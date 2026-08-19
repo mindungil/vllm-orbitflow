@@ -96,6 +96,15 @@ NONE_HASH: BlockHash
 _CBOR_HASH_FUNCTIONS = frozenset({sha256_cbor, xxhash_cbor})
 
 
+def _get_kv_connector_class(vllm_config: VllmConfig):
+    transfer_config = vllm_config.kv_transfer_config
+    if transfer_config is None:
+        return None
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    return KVConnectorFactory.get_connector_class(transfer_config)
+
+
 def init_none_hash(hash_fn: Callable[[Any], bytes]):
     global NONE_HASH
 
@@ -1256,13 +1265,11 @@ def _use_packed_kv_cache_config(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> bool:
-    from vllm.v1.orbitflow.config import is_orbitflow_enabled
-
-    if is_orbitflow_enabled(vllm_config):
-        # OrbitFlow gives every attention layer its own block table and reuses
-        # block IDs across layers. Pack page-size classes into one physical
-        # block stride so heterogeneous layer pages keep that shared ID space.
-        return len(kv_cache_groups) > 1
+    connector_cls = _get_kv_connector_class(vllm_config)
+    if connector_cls is not None:
+        override = connector_cls.use_packed_kv_cache(vllm_config, kv_cache_groups)
+        if override is not None:
+            return override
     is_dsv4 = all(
         isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
         for group in kv_cache_groups
@@ -1400,64 +1407,20 @@ def get_kv_cache_config_from_groups(
                 KVCacheTensor(size=page_size * num_blocks, shared_by=shared_by)
             )
 
-    from vllm.v1.orbitflow.config import is_orbitflow_enabled
-
-    orbitflow_num_staging_blocks = 0
-    orbitflow_num_resident_layers = 0
-    orbitflow_num_staging_banks = 1
-    if is_orbitflow_enabled(vllm_config):
-        transfer_config = vllm_config.kv_transfer_config
-        assert transfer_config is not None
-        extra_config = transfer_config.kv_connector_extra_config or {}
-        orbitflow_prefetch_distance = int(extra_config.get("prefetch_distance", 2))
-        orbitflow_num_staging_banks = int(
-            extra_config.get(
-                "num_staging_banks",
-                orbitflow_prefetch_distance + 1,
-            )
+    connector_cls = _get_kv_connector_class(vllm_config)
+    coordinator_spec = (
+        connector_cls.get_kv_cache_coordinator_spec(
+            vllm_config, kv_cache_groups, num_blocks
         )
-        if orbitflow_num_staging_banks < orbitflow_prefetch_distance + 1:
-            raise ValueError("num_staging_banks must be at least prefetch_distance + 1")
-        num_layers = len(kv_cache_groups)
-        orbitflow_num_resident_layers = int(
-            extra_config.get("num_resident_layers", num_layers)
-        )
-        requested_config = extra_config.get("num_staging_blocks")
-        if requested_config is None:
-            if orbitflow_num_resident_layers < num_layers:
-                physical_groups = (
-                    orbitflow_num_resident_layers + orbitflow_num_staging_banks
-                )
-                requested = max(
-                    orbitflow_num_staging_banks,
-                    num_blocks * orbitflow_num_staging_banks // physical_groups,
-                )
-                requested = min(requested, num_blocks - 1)
-            else:
-                requested = 0
-        else:
-            requested = int(requested_config)
-        if requested < 0:
-            raise ValueError("num_staging_blocks must be non-negative")
-        if requested >= num_blocks:
-            raise ValueError(
-                "num_staging_blocks must be smaller than the GPU KV block count"
-            )
-        orbitflow_num_staging_blocks = requested
-        if requested and requested < orbitflow_num_staging_banks:
-            raise ValueError("num_staging_blocks must be at least num_staging_banks")
-        if not 0 <= orbitflow_num_resident_layers <= num_layers:
-            raise ValueError(
-                "num_resident_layers must be between zero and the model layer count"
-            )
+        if connector_cls is not None
+        else None
+    )
 
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
-        orbitflow_num_staging_blocks=orbitflow_num_staging_blocks,
-        orbitflow_num_resident_layers=orbitflow_num_resident_layers,
-        orbitflow_num_staging_banks=orbitflow_num_staging_banks,
+        coordinator_spec=coordinator_spec,
     )
 
 
@@ -1776,28 +1739,11 @@ def get_kv_cache_groups(
         # attention free models.
         return []
 
-    from vllm.v1.orbitflow.config import is_orbitflow_enabled
-
-    if is_orbitflow_enabled(vllm_config):
-        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
-            raise ValueError(
-                "OrbitFlow requires the hybrid KV cache manager because each "
-                "attention layer needs an independent block table."
-            )
-        unsupported = [
-            layer_name
-            for layer_name, layer_spec in kv_cache_spec.items()
-            if not isinstance(layer_spec, FullAttentionSpec)
-        ]
-        if unsupported:
-            raise NotImplementedError(
-                "OrbitFlow currently supports dense full-attention layers only; "
-                f"unsupported layers: {unsupported}"
-            )
-        return [
-            KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=layer_spec)
-            for layer_name, layer_spec in kv_cache_spec.items()
-        ]
+    connector_cls = _get_kv_connector_class(vllm_config)
+    if connector_cls is not None:
+        groups = connector_cls.customize_kv_cache_groups(vllm_config, kv_cache_spec)
+        if groups is not None:
+            return groups
 
     if is_kv_cache_spec_uniform(kv_cache_spec):
         # KV cache of all layers are the same, which is true for

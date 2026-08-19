@@ -78,23 +78,27 @@ class OrbitFlowConnectorScheduler:
             packed_strides.pop() if packed_strides else self._layer_page_size_bytes[0]
         )
         self._num_layers = num_layers
-        self._num_staging_banks = kv_cache_config.orbitflow_num_staging_banks
+        coordinator_spec = kv_cache_config.coordinator_spec
+        if coordinator_spec is None:
+            raise ValueError("OrbitFlow requires a KV cache coordinator spec")
+        coordinator_config = coordinator_spec.config
+        self._num_staging_banks = int(coordinator_config["num_staging_banks"])
         self._initial_gpu_layers = tuple(
-            range(kv_cache_config.orbitflow_num_resident_layers)
+            range(int(coordinator_config["num_resident_layers"]))
         )
         self._default_prefetch_distance = min(
             int(extra_config.get("prefetch_distance", 2)),
             self._num_staging_banks - 1,
         )
         base, remainder = divmod(
-            kv_cache_config.orbitflow_num_staging_blocks,
+            int(coordinator_config["num_staging_blocks"]),
             self._num_staging_banks,
         )
         self._staging_capacity_by_bank = tuple(
             base + int(bank < remainder) for bank in range(self._num_staging_banks)
         )
-        self._resident_capacity_blocks = (
-            kv_cache_config.num_blocks - kv_cache_config.orbitflow_num_staging_blocks
+        self._resident_capacity_blocks = kv_cache_config.num_blocks - int(
+            coordinator_config["num_staging_blocks"]
         )
 
         self._step = 0

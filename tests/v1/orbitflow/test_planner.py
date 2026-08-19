@@ -18,6 +18,7 @@ from vllm.v1.core.sched.scheduler import Scheduler as CoreScheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheCoordinatorSpec,
     KVCacheGroupSpec,
     KVCacheTensor,
 )
@@ -50,6 +51,45 @@ def profile(
         transfer_ms_per_layer=transfer_ms,
         tbt_slo_ms=slo_ms,
     )
+
+
+def test_connector_owns_kv_layout_and_coordinator_policy() -> None:
+    layer_spec = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.float16,
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OrbitFlowConnector",
+            kv_connector_extra_config={
+                "prefetch_distance": 1,
+                "num_staging_banks": 2,
+                "num_resident_layers": 1,
+                "num_staging_blocks": 8,
+            },
+        ),
+    )
+
+    groups = OrbitFlowConnector.customize_kv_cache_groups(
+        vllm_config, {"layer.0": layer_spec, "layer.1": layer_spec}
+    )
+
+    assert groups is not None
+    assert [group.layer_names for group in groups] == [["layer.0"], ["layer.1"]]
+    assert OrbitFlowConnector.use_packed_kv_cache(vllm_config, groups)
+    coordinator_spec = OrbitFlowConnector.get_kv_cache_coordinator_spec(
+        vllm_config, groups, num_blocks=32
+    )
+    assert coordinator_spec is not None
+    assert coordinator_spec.factory.endswith("create_kv_cache_coordinator")
+    assert coordinator_spec.config == {
+        "num_staging_blocks": 8,
+        "num_resident_layers": 1,
+        "num_staging_banks": 2,
+    }
 
 
 def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
@@ -85,9 +125,14 @@ def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
             KVCacheGroupSpec(["small"], small),
             KVCacheGroupSpec(["large"], large),
         ],
-        orbitflow_num_staging_blocks=2,
-        orbitflow_num_resident_layers=1,
-        orbitflow_num_staging_banks=2,
+        coordinator_spec=KVCacheCoordinatorSpec(
+            factory="vllm.v1.orbitflow.coordinator.create_kv_cache_coordinator",
+            config={
+                "num_staging_blocks": 2,
+                "num_resident_layers": 1,
+                "num_staging_banks": 2,
+            },
+        ),
     )
     vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=4),
@@ -1785,23 +1830,24 @@ def test_core_resume_allocation_rollback_preserves_computed_tokens() -> None:
         num_preemptions=0,
     )
     scheduler.running = [request]
-    scheduler._orbitflow_cpu_paused_requests = {}
-    scheduler._orbitflow_restoring_req_ids = {"r"}
-    scheduler._orbitflow_migrated_req_ids = {"r"}
+    scheduler._kv_reconfig_detached_requests = {}
+    scheduler._kv_reconfig_restoring_req_ids = {"r"}
+    scheduler._kv_reconfig_migrated_req_ids = {"r"}
     scheduler.kv_cache_manager = Mock()
-    scheduler.connector = Mock()
+    scheduler.connector = OrbitFlowConnector.__new__(OrbitFlowConnector)
+    scheduler.connector.rollback_kv_cache_resume_allocation = Mock()
 
-    scheduler._rollback_orbitflow_resume_allocation(request, "kv_allocation")
+    scheduler._rollback_kv_cache_resume_allocation(request, "kv_allocation")
 
     assert scheduler.running == []
-    assert scheduler._orbitflow_cpu_paused_requests == {"r": request}
-    assert scheduler._orbitflow_restoring_req_ids == set()
-    assert scheduler._orbitflow_migrated_req_ids == set()
+    assert scheduler._kv_reconfig_detached_requests == {"r": request}
+    assert scheduler._kv_reconfig_restoring_req_ids == set()
+    assert scheduler._kv_reconfig_migrated_req_ids == set()
     assert request.status == RequestStatus.RUNNING
     assert request.num_computed_tokens == 47
     assert request.num_preemptions == 0
-    scheduler.kv_cache_manager.detach_orbitflow_request.assert_called_once_with("r")
-    scheduler.connector.rollback_orbitflow_resume_allocation.assert_called_once_with(
+    scheduler.kv_cache_manager.detach_request.assert_called_once_with("r")
+    scheduler.connector.rollback_kv_cache_resume_allocation.assert_called_once_with(
         "r", "kv_allocation"
     )
 
@@ -1815,23 +1861,22 @@ def test_core_resume_rollback_fails_closed_when_detach_raises() -> None:
         num_preemptions=0,
     )
     scheduler.running = [request]
-    scheduler._orbitflow_cpu_paused_requests = {}
-    scheduler._orbitflow_restoring_req_ids = {"r"}
-    scheduler._orbitflow_migrated_req_ids = {"r"}
+    scheduler._kv_reconfig_detached_requests = {}
+    scheduler._kv_reconfig_restoring_req_ids = {"r"}
+    scheduler._kv_reconfig_migrated_req_ids = {"r"}
     scheduler.kv_cache_manager = Mock()
-    scheduler.kv_cache_manager.detach_orbitflow_request.side_effect = RuntimeError(
-        "injected"
-    )
-    scheduler.connector = Mock()
+    scheduler.kv_cache_manager.detach_request.side_effect = RuntimeError("injected")
+    scheduler.connector = OrbitFlowConnector.__new__(OrbitFlowConnector)
+    scheduler.connector.rollback_kv_cache_resume_allocation = Mock()
 
     with pytest.raises(RuntimeError, match="rollback detach failed"):
-        scheduler._rollback_orbitflow_resume_allocation(request, "kv_allocation")
+        scheduler._rollback_kv_cache_resume_allocation(request, "kv_allocation")
 
     assert scheduler.running == []
-    assert scheduler._orbitflow_cpu_paused_requests == {"r": request}
+    assert scheduler._kv_reconfig_detached_requests == {"r": request}
     assert request.num_computed_tokens == 47
     assert request.num_preemptions == 0
-    scheduler.connector.rollback_orbitflow_resume_allocation.assert_called_once_with(
+    scheduler.connector.rollback_kv_cache_resume_allocation.assert_called_once_with(
         "r", "kv_allocation:detach_error"
     )
 

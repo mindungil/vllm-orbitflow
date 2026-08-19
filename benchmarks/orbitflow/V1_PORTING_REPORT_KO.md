@@ -85,8 +85,10 @@ TP=1/2/4 byte/hash 및 실제 pause-transaction gate와 전체 회귀가 필요�
 
 `OrbitFlowConnector`는 이 계층을 V1의 scheduler side와 worker side에 연결한다.
 production block allocation은 이 helper가 아니라
-`OrbitFlowKVCacheCoordinator`와 V1 `BlockPool`이 수행한다. connector만 추가한
-것이 아니라, 아래 이유로 V1 core도 수정했다.
+`vllm/v1/orbitflow/coordinator.py`의 `OrbitFlowKVCacheCoordinator`와 V1
+`BlockPool`이 수행한다. V1 core에는 OrbitFlow 정책을 넣지 않고, connector가
+선택하는 KV group layout/coordinator와 live reconfiguration을 실행하는 일반
+extension point만 추가했다.
 
 ### 4.2 KV layout과 allocator
 
@@ -96,6 +98,12 @@ production block allocation은 이 helper가 아니라
 - `vllm/v1/core/kv_cache_coordinator.py`
 - `vllm/v1/core/kv_cache_manager.py`
 - `vllm/v1/kv_cache_interface.py`
+- `vllm/v1/orbitflow/coordinator.py`
+
+앞의 네 core 파일은 custom group/coordinator factory와 group 재배치라는 일반
+계약만 가진다. 레이어별 residence, staging bank 수와 partition 계산, 실제
+staging allocator는 OrbitFlow 모듈에 남긴다. 따라서 일반 V1 경로는 custom
+coordinator가 없으면 기존 coordinator를 그대로 사용한다.
 
 일반 V1 KV group은 모든 attention layer가 같은 request block ownership을
 공유한다. OrbitFlow는 request A의 layer 0은 resident이고 layer 1은 offloaded인
@@ -195,6 +203,8 @@ release하지 않는다.
 
 초기 호환 필드인 synthetic `orbitflow_deposit_ms`만으로는 논문과 같은 semantics가
 아니다. 최종 포트는 `EngineCore`의 실제 output 경로에 FIFO를 넣었다.
+`EngineCore`는 일반 `OutputPacingPolicy`만 호출하고, FIFO와 TBT 해석은
+connector가 생성한 `OrbitFlowTokenDeposit`이 구현한다.
 
 - request별 TBT SLO와 ratio로 release cadence 계산
 - frontend 전송보다 generation이 앞서갈 수 있도록 output buffering
@@ -232,7 +242,7 @@ MILP가 infeasible임을 증명한 뒤 적용되는 final-request liveness fallb
 
 | 선택지 | 채택 여부 | 판단 |
 | --- | --- | --- |
-| Out-of-tree KV connector만 구현 | 채택하지 않음 | request-wise per-layer block ownership, pre-KV-update barrier, migration block-table 교체가 V1 core hook을 요구 |
+| core extension 없이 out-of-tree KV connector만 구현 | 채택하지 않음 | request-wise per-group block ownership, pre-KV-update barrier, migration block-table 교체에는 V1의 일반 hook이 필요 |
 | V1 generic offload job tracker 재사용 | 채택하지 않음 | generic 경로는 group 간 block ID uniqueness를 가정하지만 OrbitFlow는 staging ID를 layer 간 의도적으로 재사용 |
 | 전용 attention kernel 작성 | 채택하지 않음 | V1 attention 앞뒤 hook과 CUDA event로 correctness와 overlap을 구현할 수 있어 kernel fork 비용을 피함 |
 | PAUSE 시 KV 해제 후 recompute | 채택하지 않음 | 논문의 non-destructive PAUSE/RESUME semantics를 깨고 recomputation cost를 숨김 |

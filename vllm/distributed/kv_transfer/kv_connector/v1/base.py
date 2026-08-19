@@ -43,6 +43,7 @@ The class provides the following primitives:
 import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -64,7 +65,13 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.engine.output_pacing import OutputPacingPolicy
+    from vllm.v1.kv_cache_interface import (
+        KVCacheConfig,
+        KVCacheCoordinatorSpec,
+        KVCacheGroupSpec,
+        KVCacheSpec,
+    )
     from vllm.v1.request import Request
 
 # s_tensor_list, d_tensor_list, s_indices, d_indices, direction
@@ -168,6 +175,74 @@ class KVConnectorWorkerMetadata(ABC):
         pass
 
 
+@dataclass(frozen=True)
+class KVCachePlacementPlan:
+    """Connector-selected request holds and KV-group residence."""
+
+    held_request_ids: frozenset[str]
+    resident_groups: dict[str, tuple[int, ...]]
+
+
+class SupportsKVCacheReconfiguration(ABC):
+    """Connector capability for live, scheduler-owned KV reconfiguration."""
+
+    @abstractmethod
+    def prepare_kv_cache_placement(
+        self, requests: Iterable["Request"], step: int
+    ) -> KVCachePlacementPlan:
+        raise NotImplementedError
+
+    @abstractmethod
+    def take_ready_kv_cache_migrations(
+        self,
+        available_blocks: int,
+        in_flight_request_ids: frozenset[str],
+    ) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def take_fenced_kv_cache_request_ids(self) -> set[str]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def is_kv_cache_detach(self, request_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_kv_cache_detached(
+        self, allocation_counts: dict[str, tuple[int, int]]
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def take_kv_cache_resume_requests(self) -> tuple[str, ...]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def mark_kv_cache_resume_allocated(
+        self, allocations: dict[str, tuple[int, int, int]]
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def rollback_kv_cache_resume_allocation(self, request_id: str, reason: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def cancel_kv_cache_resume_allocation(self, request_id: str, reason: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def take_completed_kv_cache_resumes(self) -> set[str]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def sync_kv_cache_block_ids(
+        self, request_block_ids: dict[str, tuple[list[int], ...]]
+    ) -> None:
+        raise NotImplementedError
+
+
 class KVConnectorBase_V1(ABC):
     """
     Base class for KV connectors.
@@ -185,6 +260,42 @@ class KVConnectorBase_V1(ABC):
     def load_before_kv_update(self) -> bool:
         """Whether staged KV must be loaded before a separate KV update op."""
         return False
+
+    @classmethod
+    def customize_kv_cache_groups(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_spec: dict[str, "KVCacheSpec"],
+    ) -> list["KVCacheGroupSpec"] | None:
+        """Return connector-specific KV groups, or ``None`` for V1 defaults."""
+        return None
+
+    @classmethod
+    def use_packed_kv_cache(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_groups: list["KVCacheGroupSpec"],
+    ) -> bool | None:
+        """Override packed KV allocation, or return ``None`` for V1 defaults."""
+        return None
+
+    @classmethod
+    def get_kv_cache_coordinator_spec(
+        cls,
+        vllm_config: "VllmConfig",
+        kv_cache_groups: list["KVCacheGroupSpec"],
+        num_blocks: int,
+    ) -> "KVCacheCoordinatorSpec | None":
+        """Return an optional custom coordinator factory specification."""
+        return None
+
+    def create_output_pacing_policy(self) -> "OutputPacingPolicy | None":
+        """Return an optional engine-output pacing policy."""
+        return None
+
+    def update_output_pacing_backlog(self, token_counts: dict[str, int]) -> None:
+        """Receive the current per-request output backlog, if needed."""
+        return None
 
     def __init__(
         self,

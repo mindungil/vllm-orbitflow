@@ -69,6 +69,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.output_pacing import OutputPacingPolicy
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -156,24 +157,10 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
-        self._orbitflow_token_deposit = None
-        self._orbitflow_default_tbt_slo_ms = 100.0
-        from vllm.v1.orbitflow.config import (
-            get_orbitflow_extra_config,
-            is_orbitflow_enabled,
+        connector = self.scheduler.get_kv_connector()
+        self._output_pacing_policy: OutputPacingPolicy | None = (
+            connector.create_output_pacing_policy() if connector is not None else None
         )
-
-        if is_orbitflow_enabled(vllm_config):
-            orbitflow_config = get_orbitflow_extra_config(vllm_config)
-            self._orbitflow_default_tbt_slo_ms = float(
-                orbitflow_config.get("tbt_slo_ms", 100.0)
-            )
-            if bool(orbitflow_config.get("enable_token_deposit", False)):
-                from vllm.v1.orbitflow.token_deposit import OrbitFlowTokenDeposit
-
-                self._orbitflow_token_deposit = OrbitFlowTokenDeposit(
-                    float(orbitflow_config.get("token_deposit_slo_ratio", 1.0))
-                )
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
@@ -418,18 +405,9 @@ class EngineCore:
                 "Disabling KVTransfer for this request."
             )
 
-        if self._orbitflow_token_deposit is not None:
-            params = request.kv_transfer_params or {}
-            self._orbitflow_token_deposit.register(
-                request.request_id,
-                float(
-                    params.get(
-                        "orbitflow_tbt_slo_ms",
-                        self._orbitflow_default_tbt_slo_ms,
-                    )
-                ),
-            )
-            self._sync_orbitflow_token_deposits()
+        if self._output_pacing_policy is not None:
+            self._output_pacing_policy.register_request(request)
+            self._sync_output_pacing_backlog()
 
         self.scheduler.add_request(request)
         if request.abort_immediately:
@@ -444,41 +422,36 @@ class EngineCore:
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
-        if self._orbitflow_token_deposit is not None:
-            self._orbitflow_token_deposit.abort(request_ids)
-            self._sync_orbitflow_token_deposits()
+        if self._output_pacing_policy is not None:
+            self._output_pacing_policy.abort_requests(request_ids)
+            self._sync_output_pacing_backlog()
 
-    def _sync_orbitflow_token_deposits(self) -> None:
-        deposit = self._orbitflow_token_deposit
-        if deposit is None:
+    def _sync_output_pacing_backlog(self) -> None:
+        policy = self._output_pacing_policy
+        if policy is None:
             return
         connector = self.scheduler.get_kv_connector()
-        update = (
-            getattr(connector, "update_orbitflow_token_deposits", None)
-            if connector is not None
-            else None
-        )
-        if update is not None:
-            update(deposit.token_counts())
+        if connector is not None:
+            connector.update_output_pacing_backlog(policy.token_counts())
 
-    def _process_orbitflow_token_deposits(
+    def _process_output_pacing(
         self, outputs: dict[int, EngineCoreOutputs]
     ) -> dict[int, EngineCoreOutputs]:
-        deposit = self._orbitflow_token_deposit
-        if deposit is None:
+        policy = self._output_pacing_policy
+        if policy is None:
             return outputs
-        outputs = deposit.process(outputs, time.monotonic())
-        self._sync_orbitflow_token_deposits()
+        outputs = policy.process(outputs, time.monotonic())
+        self._sync_output_pacing_backlog()
         return outputs
 
-    def _poll_orbitflow_token_deposits(self) -> dict[int, EngineCoreOutputs]:
-        deposit = self._orbitflow_token_deposit
-        if deposit is None:
+    def _poll_output_pacing(self) -> dict[int, EngineCoreOutputs]:
+        policy = self._output_pacing_policy
+        if policy is None:
             return {}
         now = time.monotonic()
-        outputs = deposit.poll(now)
-        self._sync_orbitflow_token_deposits()
-        if not outputs and (delay := deposit.next_release_delay_s(now)) is not None:
+        outputs = policy.poll(now)
+        self._sync_output_pacing_backlog()
+        if not outputs and (delay := policy.next_release_delay_s(now)) is not None:
             time.sleep(min(delay, 0.001))
         return outputs
 
@@ -554,7 +527,7 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
-            return self._poll_orbitflow_token_deposits(), False
+            return self._poll_output_pacing(), False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
@@ -574,7 +547,7 @@ class EngineCore:
         )
 
         return (
-            self._process_orbitflow_token_deposits(engine_core_outputs),
+            self._process_output_pacing(engine_core_outputs),
             scheduler_output.total_num_scheduled_tokens > 0,
         )
 
@@ -655,7 +628,7 @@ class EngineCore:
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
-            return self._poll_orbitflow_token_deposits(), False
+            return self._poll_output_pacing(), False
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -701,7 +674,7 @@ class EngineCore:
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return (
-            self._process_orbitflow_token_deposits(engine_core_outputs),
+            self._process_output_pacing(engine_core_outputs),
             model_executed,
         )
 
@@ -1325,8 +1298,8 @@ class EngineCoreProc(EngineCore):
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
             or (
-                self._orbitflow_token_deposit is not None
-                and self._orbitflow_token_deposit.has_pending()
+                self._output_pacing_policy is not None
+                and self._output_pacing_policy.has_pending()
             )
         )
 

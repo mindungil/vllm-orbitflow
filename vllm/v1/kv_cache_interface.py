@@ -8,7 +8,7 @@ from collections import Counter
 from dataclasses import dataclass, fields, replace
 from enum import Enum, IntEnum
 from math import prod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from typing_extensions import Self
@@ -916,6 +916,14 @@ class KVCacheGroupSpec:
     is_eagle_group: bool = False
 
 
+@dataclass(frozen=True)
+class KVCacheCoordinatorSpec:
+    """Factory and opaque settings for a custom KV cache coordinator."""
+
+    factory: str
+    config: dict[str, Any]
+
+
 @dataclass
 class KVCacheConfig:
     """
@@ -934,11 +942,7 @@ class KVCacheConfig:
     For models with multiple types of attention, there will be multiple groups,
     see `_get_kv_cache_config_uniform_page_size` for more details.
     """
-    # OrbitFlow reserves these physical blocks as a layer-reused staging
-    # window. Zero keeps the regular V1 allocation path unchanged.
-    orbitflow_num_staging_blocks: int = 0
-    orbitflow_num_resident_layers: int = 0
-    orbitflow_num_staging_banks: int = 1
+    coordinator_spec: KVCacheCoordinatorSpec | None = None
 
     @property
     def has_mamba_layers(self) -> bool:

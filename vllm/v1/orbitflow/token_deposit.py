@@ -3,9 +3,12 @@
 
 import math
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine.output_pacing import OutputPacingPolicy
+from vllm.v1.request import Request
 
 
 @dataclass
@@ -15,7 +18,7 @@ class _DepositedOutput:
     num_tokens: int
 
 
-class OrbitFlowTokenDeposit:
+class OrbitFlowTokenDeposit(OutputPacingPolicy):
     """Pace engine outputs while decode continues ahead of the client.
 
     Produced tokens are held in a per-request FIFO and released at the
@@ -25,10 +28,15 @@ class OrbitFlowTokenDeposit:
     multiprocessing engine loops.
     """
 
-    def __init__(self, slo_ratio: float = 1.0) -> None:
+    def __init__(
+        self, slo_ratio: float = 1.0, default_tbt_slo_ms: float = 100.0
+    ) -> None:
         if slo_ratio <= 0:
             raise ValueError("token_deposit_slo_ratio must be positive")
+        if default_tbt_slo_ms <= 0:
+            raise ValueError("default_tbt_slo_ms must be positive")
         self._slo_ratio = slo_ratio
+        self._default_tbt_slo_ms = default_tbt_slo_ms
         self._interval_s: dict[str, float] = {}
         self._last_release_s: dict[str, float] = {}
         self._queues: dict[str, deque[_DepositedOutput]] = {}
@@ -43,6 +51,13 @@ class OrbitFlowTokenDeposit:
         self._queues.setdefault(request_id, deque())
         self._queued_tokens[request_id] = 0
 
+    def register_request(self, request: Request) -> None:
+        params = request.kv_transfer_params or {}
+        self.register(
+            request.request_id,
+            float(params.get("orbitflow_tbt_slo_ms", self._default_tbt_slo_ms)),
+        )
+
     def abort(self, request_ids: list[str]) -> None:
         for request_id in request_ids:
             self._interval_s.pop(request_id, None)
@@ -52,6 +67,9 @@ class OrbitFlowTokenDeposit:
             self._request_finished.discard(request_id)
             for finished in self._finished.values():
                 finished.discard(request_id)
+
+    def abort_requests(self, request_ids: Iterable[str]) -> None:
+        self.abort(list(request_ids))
 
     def process(
         self,
@@ -67,13 +85,15 @@ class OrbitFlowTokenDeposit:
         for client_index, batch in outputs.items():
             immediate = []
             for output in batch.outputs:
-                queue = self._queues.get(output.request_id)
-                if queue is None:
+                request_queue = self._queues.get(output.request_id)
+                if request_queue is None:
                     immediate.append(output)
                     continue
                 num_tokens = len(output.new_token_ids)
-                if num_tokens or queue or output.finished:
-                    queue.append(_DepositedOutput(client_index, output, num_tokens))
+                if num_tokens or request_queue or output.finished:
+                    request_queue.append(
+                        _DepositedOutput(client_index, output, num_tokens)
+                    )
                     self._queued_tokens[output.request_id] += num_tokens
                     self._last_release_s.setdefault(output.request_id, now_s)
                     if output.finished:

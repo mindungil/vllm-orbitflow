@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
@@ -21,7 +21,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorRole,
     SupportsHMA,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    SupportsKVCacheReconfiguration,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -125,9 +128,9 @@ class Scheduler(SchedulerInterface):
         # will have a corresponding KVConnector with Role=WORKER.
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
-        self._orbitflow_migrated_req_ids: set[str] = set()
-        self._orbitflow_cpu_paused_requests: dict[str, Request] = {}
-        self._orbitflow_restoring_req_ids: set[str] = set()
+        self._kv_reconfig_migrated_req_ids: set[str] = set()
+        self._kv_reconfig_detached_requests: dict[str, Request] = {}
+        self._kv_reconfig_restoring_req_ids: set[str] = set()
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
@@ -399,192 +402,111 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
-        self._orbitflow_paused_req_ids: set[str] = set()
-        # Inspect the connector class before resolving the bound hook. Generic
-        # Mock/proxy connectors synthesize arbitrary attributes via
-        # ``__getattr__`` and must not accidentally opt into OrbitFlow.
-        prepare_orbitflow = None
-        if (
-            self.connector is not None
-            and getattr(type(self.connector), "prepare_orbitflow_placement", None)
-            is not None
-        ):
-            prepare_orbitflow = getattr(
-                self.connector, "prepare_orbitflow_placement", None
+        self._kv_reconfig_held_req_ids: set[str] = set()
+        reconfig = (
+            self.connector
+            if isinstance(self.connector, SupportsKVCacheReconfiguration)
+            else None
+        )
+        if reconfig is not None:
+            placement = reconfig.prepare_kv_cache_placement(
+                self.requests.values(), self.current_step
             )
-        if prepare_orbitflow is not None:
-            placement = prepare_orbitflow(self.requests.values(), self.current_step)
-            self._orbitflow_paused_req_ids.update(placement.paused_request_ids)
-            self._orbitflow_paused_req_ids.update(
-                placement.admission_deferred_request_ids
+            self._kv_reconfig_held_req_ids.update(placement.held_request_ids)
+            migrations = reconfig.take_ready_kv_cache_migrations(
+                self.kv_cache_manager.block_pool.get_num_free_blocks(),
+                self._get_in_flight_request_ids(),
             )
-            take_migrations = getattr(
-                self.connector, "take_ready_orbitflow_migrations", None
+            self._kv_reconfig_held_req_ids.update(
+                reconfig.take_fenced_kv_cache_request_ids()
             )
-            if take_migrations is not None:
-                migrations = take_migrations(
-                    self.kv_cache_manager.block_pool.get_num_free_blocks(),
-                    self._get_in_flight_request_ids(),
+            detach_ids = {
+                req_id
+                for req_id, (_, target) in migrations.items()
+                if not target and reconfig.is_kv_cache_detach(req_id)
+            }
+            freed_blocks: dict[str, tuple[int, int]] = {}
+            for req_id in detach_ids:
+                freed_blocks[req_id] = self.kv_cache_manager.detach_request(req_id)
+                logger.info(
+                    "Detached request %s and freed %d resident blocks plus %d "
+                    "staging assignments",
+                    req_id,
+                    *freed_blocks[req_id],
                 )
-                take_fenced = getattr(
-                    self.connector,
-                    "take_fenced_orbitflow_migration_request_ids",
-                    None,
+                request = self.requests.get(req_id)
+                if request is not None and request in self.running:
+                    self.running.remove(request)
+                    self._kv_reconfig_detached_requests[req_id] = request
+            if detach_ids:
+                reconfig.mark_kv_cache_detached(freed_blocks)
+            migrations = {
+                req_id: migration
+                for req_id, migration in migrations.items()
+                if req_id not in detach_ids
+            }
+            if migrations:
+                self.kv_cache_manager.reconfigure_requests(
+                    {
+                        req_id: frozenset(target)
+                        for req_id, (_, target) in migrations.items()
+                    }
                 )
-                if take_fenced is not None:
-                    self._orbitflow_paused_req_ids.update(take_fenced())
-                is_pause_detach = getattr(
-                    self.connector, "is_orbitflow_pause_detach", None
-                )
-                pause_detach_ids = {
-                    req_id
-                    for req_id, (_, target) in migrations.items()
-                    if not target
-                    and is_pause_detach is not None
-                    and is_pause_detach(req_id)
-                }
-                freed_pause_blocks: dict[str, tuple[int, int]] = {}
-                for req_id in pause_detach_ids:
-                    freed_pause_blocks[req_id] = (
-                        self.kv_cache_manager.detach_orbitflow_request(req_id)
-                    )
-                    logger.info(
-                        "OrbitFlow detached paused request %s and freed %d resident "
-                        "blocks plus %d staging assignments",
-                        req_id,
-                        *freed_pause_blocks[req_id],
-                    )
-                    request = self.requests.get(req_id)
-                    if request is not None and request in self.running:
-                        self.running.remove(request)
-                        paused_requests = cast(
-                            dict[str, Request] | None,
-                            getattr(self, "_orbitflow_cpu_paused_requests", None),
+            migrated_block_ids = {
+                req_id: self.kv_cache_manager.get_block_ids(req_id)
+                for req_id in migrations
+            }
+            if self.needs_kv_cache_zeroing:
+                for req_id, (current, target) in migrations.items():
+                    for group in set(target) - set(current):
+                        self._skip_zero_block_ids.update(
+                            migrated_block_ids[req_id][group]
                         )
-                        if paused_requests is None:
-                            paused_requests = {}
-                            self._orbitflow_cpu_paused_requests = paused_requests
-                        paused_requests[req_id] = request
-                if pause_detach_ids:
-                    mark_detached = getattr(
-                        self.connector, "mark_orbitflow_pause_detached", None
-                    )
-                    if mark_detached is not None:
-                        mark_detached(freed_pause_blocks)
-                migrations = {
-                    req_id: migration
-                    for req_id, migration in migrations.items()
-                    if req_id not in pause_detach_ids
-                }
-                if migrations:
-                    self.kv_cache_manager.migrate_orbitflow_requests(
-                        {
-                            req_id: frozenset(target)
-                            for req_id, (_, target) in migrations.items()
-                        }
-                    )
-                migrated_block_ids = {
-                    req_id: self.kv_cache_manager.get_block_ids(req_id)
-                    for req_id in migrations
-                }
-                # Promoted layers are restored in full by OrbitFlow's H2D
-                # force-load. Never let the generic fresh-block zeroer race
-                # that restore on another CUDA stream.
-                if self.needs_kv_cache_zeroing:
-                    for req_id, (current, target) in migrations.items():
-                        for layer in set(target) - set(current):
-                            self._skip_zero_block_ids.update(
-                                migrated_block_ids[req_id][layer]
-                            )
-                update_block_ids = getattr(
-                    self.connector,
-                    "update_orbitflow_migrated_block_ids",
-                    None,
-                )
-                if update_block_ids is not None and migrations:
-                    update_block_ids(migrated_block_ids)
-                for req_id in migrations:
-                    self._orbitflow_migrated_req_ids.add(req_id)
-                    # Do not execute against a block table rewritten in the
-                    # middle of this scheduling call. Resume on the next step,
-                    # when the V2 runner receives the complete migrated table
-                    # and the worker can force-load promoted layers first.
-                    self._orbitflow_paused_req_ids.add(req_id)
-            take_resumes = getattr(
-                self.connector, "take_orbitflow_resume_requests", None
+            if migrations:
+                reconfig.sync_kv_cache_block_ids(migrated_block_ids)
+            for req_id in migrations:
+                self._kv_reconfig_migrated_req_ids.add(req_id)
+                self._kv_reconfig_held_req_ids.add(req_id)
+
+            self._kv_reconfig_restoring_req_ids.difference_update(
+                reconfig.take_completed_kv_cache_resumes()
             )
-            if take_resumes is not None:
-                restoring = cast(
-                    set[str] | None,
-                    getattr(self, "_orbitflow_restoring_req_ids", None),
-                )
-                if restoring is None:
-                    restoring = set()
-                    self._orbitflow_restoring_req_ids = restoring
-                take_completed_resumes = getattr(
-                    self.connector, "take_completed_orbitflow_resumes", None
-                )
-                if take_completed_resumes is not None:
-                    restoring.difference_update(take_completed_resumes())
-                resume_ids = (
-                    take_resumes() if self._pause_state == PauseState.UNPAUSED else ()
-                )
-                paused_requests = cast(
-                    dict[str, Request],
-                    getattr(self, "_orbitflow_cpu_paused_requests", {}),
-                )
-                for req_id in resume_ids:
-                    rollback_resume = getattr(
-                        self.connector,
-                        "rollback_orbitflow_resume_allocation",
-                        None,
+            resume_ids = (
+                reconfig.take_kv_cache_resume_requests()
+                if self._pause_state == PauseState.UNPAUSED
+                else ()
+            )
+            for req_id in resume_ids:
+                request = self._kv_reconfig_detached_requests.get(req_id)
+                if request is None:
+                    reconfig.cancel_kv_cache_resume_allocation(
+                        req_id, "missing_detached_request"
                     )
-                    request = paused_requests.get(req_id)
-                    if request is None:
-                        cancel_resume = getattr(
-                            self.connector,
-                            "cancel_orbitflow_resume_allocation",
-                            None,
-                        )
-                        if cancel_resume is not None:
-                            cancel_resume(req_id, "missing_cpu_paused_request")
-                        continue
-                    if (
-                        self.requests.get(req_id) is not request
-                        or RequestStatus.is_finished(request.status)
-                        or request in self.running
-                        or req_id in restoring
-                    ):
-                        cancel_resume = getattr(
-                            self.connector,
-                            "cancel_orbitflow_resume_allocation",
-                            None,
-                        )
-                        if cancel_resume is not None:
-                            cancel_resume(req_id, "invalid_cpu_paused_request")
-                        continue
-                    if len(self.running) >= self.max_num_running_reqs:
-                        if rollback_resume is not None:
-                            rollback_resume(req_id, "max_num_seqs")
-                        continue
-                    paused_requests.pop(req_id)
-                    self.running.append(request)
-                    restoring.add(req_id)
-                    # The request stayed logically cached in the V2 runner
-                    # while its GPU KV was detached. Its freshly allocated
-                    # table must therefore replace the runner's entire old
-                    # table, exactly like an in-place OrbitFlow migration.
-                    self._orbitflow_migrated_req_ids.add(req_id)
-            for request_placement in placement.requests:
-                if request_placement.request_id in getattr(
-                    self, "_orbitflow_cpu_paused_requests", {}
-                ):
                     continue
-                blocks = self.kv_cache_manager.get_blocks(request_placement.request_id)
+                if (
+                    self.requests.get(req_id) is not request
+                    or RequestStatus.is_finished(request.status)
+                    or request in self.running
+                    or req_id in self._kv_reconfig_restoring_req_ids
+                ):
+                    reconfig.cancel_kv_cache_resume_allocation(
+                        req_id, "invalid_detached_request"
+                    )
+                    continue
+                if len(self.running) >= self.max_num_running_reqs:
+                    reconfig.rollback_kv_cache_resume_allocation(req_id, "max_num_seqs")
+                    continue
+                self._kv_reconfig_detached_requests.pop(req_id)
+                self.running.append(request)
+                self._kv_reconfig_restoring_req_ids.add(req_id)
+                self._kv_reconfig_migrated_req_ids.add(req_id)
+            for req_id, resident_groups in placement.resident_groups.items():
+                if req_id in self._kv_reconfig_detached_requests:
+                    continue
+                blocks = self.kv_cache_manager.get_blocks(req_id)
                 if not any(blocks.blocks):
-                    self.kv_cache_manager.coordinator.set_request_resident_layers(
-                        request_placement.request_id,
-                        frozenset(request_placement.gpu_layers),
+                    self.kv_cache_manager.coordinator.set_request_resident_groups(
+                        req_id, frozenset(resident_groups)
                     )
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -603,7 +525,7 @@ class Scheduler(SchedulerInterface):
         preempted_reqs: list[Request] = []
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
-        orbitflow_resume_allocations: dict[str, tuple[int, int, int]] = {}
+        kv_reconfig_resume_allocations: dict[str, tuple[int, int, int]] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
         if self._pause_state == PauseState.PAUSED_ALL:
@@ -633,7 +555,7 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
-            if request.request_id in self._orbitflow_paused_req_ids:
+            if request.request_id in self._kv_reconfig_held_req_ids:
                 req_index += 1
                 continue
 
@@ -738,17 +660,10 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
 
-                    restoring = cast(
-                        set[str], getattr(self, "_orbitflow_restoring_req_ids", set())
-                    )
-                    if request.request_id in restoring:
-                        # A detached OrbitFlow request must never enter V1's
-                        # generic preemption path: that path resets
-                        # num_computed_tokens and silently turns resume into
-                        # recomputation. Allocation is capacity-checked before
-                        # it mutates block ownership; detach once more to clean
-                        # the requested residence entry and fail closed.
-                        self._rollback_orbitflow_resume_allocation(
+                    if request.request_id in self._kv_reconfig_restoring_req_ids:
+                        # A detached request must never enter V1's generic
+                        # recompute-preemption path while restoration is active.
+                        self._rollback_kv_cache_resume_allocation(
                             request, "kv_allocation"
                         )
                         restore_allocation_rolled_back = True
@@ -756,13 +671,11 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
-                    restoring = cast(
-                        set[str], getattr(self, "_orbitflow_restoring_req_ids", set())
-                    )
                     preemption_candidates = [
                         candidate
                         for candidate in self.running
-                        if candidate.request_id not in restoring
+                        if candidate.request_id
+                        not in self._kv_reconfig_restoring_req_ids
                     ]
                     if not preemption_candidates:
                         break
@@ -811,19 +724,19 @@ class Scheduler(SchedulerInterface):
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
-            restoring = cast(
-                set[str], getattr(self, "_orbitflow_restoring_req_ids", set())
-            )
-            if request_id in restoring:
+            if request_id in self._kv_reconfig_restoring_req_ids:
                 resident_blocks, staging_blocks = (
-                    self.kv_cache_manager.get_orbitflow_allocation_counts(request_id)
+                    self.kv_cache_manager.get_allocation_counts(request_id)
                 )
-                orbitflow_resume_allocations[request_id] = (
+                kv_reconfig_resume_allocations[request_id] = (
                     resident_blocks,
                     staging_blocks,
                     request.num_computed_tokens,
                 )
-            if request_id in restoring and self.needs_kv_cache_zeroing:
+            if (
+                request_id in self._kv_reconfig_restoring_req_ids
+                and self.needs_kv_cache_zeroing
+            ):
                 for group in self.kv_cache_manager.get_block_ids(request_id):
                     self._skip_zero_block_ids.update(group)
             num_scheduled_tokens[request_id] = num_new_tokens
@@ -889,7 +802,7 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
-                if request_id in self._orbitflow_paused_req_ids:
+                if request_id in self._kv_reconfig_held_req_ids:
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
@@ -1348,30 +1261,26 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         )
 
-        if orbitflow_resume_allocations and self.connector is not None:
-            mark_resume_allocated = getattr(
-                self.connector, "mark_orbitflow_resume_allocated", None
-            )
-            if mark_resume_allocated is not None:
-                try:
-                    mark_resume_allocated(orbitflow_resume_allocations)
-                except Exception:
-                    for req_id in orbitflow_resume_allocations:
-                        request = self.requests.get(req_id)
-                        if request is not None:
-                            self._rollback_orbitflow_resume_allocation(
-                                request, "commit_validation"
-                            )
-                    raise
+        if kv_reconfig_resume_allocations:
+            assert reconfig is not None
+            try:
+                reconfig.mark_kv_cache_resume_allocated(kv_reconfig_resume_allocations)
+            except Exception:
+                for req_id in kv_reconfig_resume_allocations:
+                    request = self.requests.get(req_id)
+                    if request is not None:
+                        self._rollback_kv_cache_resume_allocation(
+                            request, "commit_validation"
+                        )
+                raise
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
         if self.connector is not None:
-            sync_orbitflow = getattr(self.connector, "sync_orbitflow_block_ids", None)
-            if sync_orbitflow is not None:
-                sync_orbitflow(
+            if reconfig is not None:
+                reconfig.sync_kv_cache_block_ids(
                     {
                         req_id: self.kv_cache_manager.get_block_ids(req_id)
                         for req_id in scheduler_output.num_scheduled_tokens
@@ -1445,39 +1354,29 @@ class Scheduler(SchedulerInterface):
         self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
 
-    def _rollback_orbitflow_resume_allocation(
+    def _rollback_kv_cache_resume_allocation(
         self, request: Request, reason: str
     ) -> None:
-        """Return a failed restore to CPU-paused state without recomputation."""
+        """Return a failed restore to detached state without recomputation."""
         detach_error: Exception | None = None
         try:
-            self.kv_cache_manager.detach_orbitflow_request(request.request_id)
+            self.kv_cache_manager.detach_request(request.request_id)
         except Exception as exc:  # fail closed; never fall through to recompute
             detach_error = exc
         finally:
             if request in self.running:
                 self.running.remove(request)
-            paused_requests = getattr(self, "_orbitflow_cpu_paused_requests", None)
-            if paused_requests is None:
-                paused_requests = self._orbitflow_cpu_paused_requests = {}
-            paused_requests[request.request_id] = request
-            getattr(self, "_orbitflow_restoring_req_ids", set()).discard(
-                request.request_id
-            )
-            getattr(self, "_orbitflow_migrated_req_ids", set()).discard(
-                request.request_id
-            )
-            rollback_resume = getattr(
-                self.connector, "rollback_orbitflow_resume_allocation", None
-            )
-            if rollback_resume is not None:
-                rollback_resume(
+            self._kv_reconfig_detached_requests[request.request_id] = request
+            self._kv_reconfig_restoring_req_ids.discard(request.request_id)
+            self._kv_reconfig_migrated_req_ids.discard(request.request_id)
+            if isinstance(self.connector, SupportsKVCacheReconfiguration):
+                self.connector.rollback_kv_cache_resume_allocation(
                     request.request_id,
                     reason if detach_error is None else f"{reason}:detach_error",
                 )
         if detach_error is not None:
             raise RuntimeError(
-                f"OrbitFlow restore rollback detach failed for {request.request_id}"
+                f"KV restore rollback detach failed for {request.request_id}"
             ) from detach_error
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
@@ -1613,10 +1512,10 @@ class Scheduler(SchedulerInterface):
             if not self.use_v2_model_runner:  # noqa: SIM102
                 if req_id not in self.prev_step_scheduled_req_ids:
                     all_token_ids[req_id] = req.all_token_ids.copy()
-            if req_id in self._orbitflow_migrated_req_ids:
+            if req_id in self._kv_reconfig_migrated_req_ids:
                 new_block_ids.append(self.kv_cache_manager.get_block_ids(req_id))
                 resumed_req_ids.add(req_id)
-                self._orbitflow_migrated_req_ids.remove(req_id)
+                self._kv_reconfig_migrated_req_ids.remove(req_id)
             else:
                 new_block_ids.append(
                     req_to_new_blocks[req_id].get_block_ids(allow_none=True)
@@ -2426,11 +2325,9 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
-        getattr(self, "_orbitflow_cpu_paused_requests", {}).pop(
-            request.request_id, None
-        )
-        getattr(self, "_orbitflow_restoring_req_ids", set()).discard(request.request_id)
-        self._orbitflow_migrated_req_ids.discard(request.request_id)
+        self._kv_reconfig_detached_requests.pop(request.request_id, None)
+        self._kv_reconfig_restoring_req_ids.discard(request.request_id)
+        self._kv_reconfig_migrated_req_ids.discard(request.request_id)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
         request_id = request.request_id
