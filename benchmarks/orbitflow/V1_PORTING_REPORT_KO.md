@@ -336,19 +336,24 @@ profile-mismatch trigger와 stale rejection은 실제 GPU에서 발생했다. �
 
 ## 8. 의도적으로 지원하지 않는 조합
 
-현재 포트는 시작 시 다음 조합을 명시적으로 거부한다.
+현재 포트는 시작 시 다음 조합을 명시적으로 거부한다. 정본은
+`docs/features/orbitflow_v1.md`이며, 이 절은 그 내용을 따른다.
 
 - pipeline parallelism
-- speculative decoding
 - prefix caching
 - Token Deposit과 data parallel size가 1보다 큰 조합
-- full/dense attention이 아니거나 KV page size가 layer 간 다른 모델
+- full/dense attention이 아닌 layer
+- target KV만 사용하는 `ngram`/`ngram_gpu` 이외의 speculative decoding.
+  EAGLE, MTP, `draft_model` 같은 model-based proposer는 draft KV layer의
+  placement semantics가 정의되기 전까지 비활성이다.
 
-connector는 synchronous V1 scheduling을 사용한다. 여기서 “synchronous
-scheduling”은 vLLM의 async-scheduling 기능을 끈다는 뜻이며, OrbitFlow의
-CPU planner 자체는 one-step-ahead background thread에서 동작할 수 있다.
-layer-wise asynchronous operation은 full CUDA graph에 capture할 수 없어
-piecewise CUDA graph mode를 요구한다.
+다음 두 항목은 이전 판에서 거부 목록에 있었으나 현재는 지원한다.
+
+- layer 간 KV page size가 다른 모델. 공유 physical block stride로 packing한다.
+- vLLM async scheduling. migration은 async 경계에서 fence되며, OrbitFlow의
+  CPU planner는 여전히 one-step-ahead background thread에서 동작한다.
+  layer-wise asynchronous operation은 full CUDA graph에 capture할 수 없어
+  piecewise CUDA graph mode를 요구한다.
 
 NVMe는 capacity tier다. pinned DRAM과 같은 latency tier라고 주장하지 않는다.
 Token Deposit도 hard deadline scheduler가 아니다.

@@ -16,7 +16,7 @@ and separates tested behavior from unsupported combinations.
 | Future decode/KV growth window | Per-request KV bytes per step constrain the placement validity window; scheduler replans on expiry/topology/profile changes | planner window tests and multi-epoch GPU logs | Complete |
 | Runtime feedback and re-planning | Worker timing profiles are aggregated by `OrbitFlowRuntimeProfiler`, returned through connector output, and consumed in later planning epochs | profiler/runtime/controller tests and observed placement epochs | Complete |
 | One-step-ahead solver execution | Steady-state replans run on a dedicated CPU thread for the next decode step; profiles add one token of KV growth, incompatible arrivals are held until a compatible plan is consumed, and initial/safety plans remain synchronous | controller tests and machine-readable planner trace | Implemented; GPU transition evidence pending |
-| PAUSE/RESUME without recomputation | A running victim's full KV is deposited on every TP rank, all permanent/staging GPU blocks are released, Request state remains intact, and fresh blocks are restored before decode resumes | transaction/liveness tests; TP=1/2/4 forced-pause traces with positive freed-block counts, byte validation, and batch-shape-matched output controls | Complete; final campaign rerun pending |
+| PAUSE/RESUME without recomputation | A running victim's full KV is deposited at once on every TP rank (see the eviction-granularity note below), all permanent/staging GPU blocks are released, Request state remains intact, and fresh blocks are restored before decode resumes | transaction/liveness tests; TP=1/2/4 forced-pause traces with positive freed-block counts, byte validation, and batch-shape-matched output controls | Complete; final campaign rerun pending |
 | Live layer migration | Demoted layers are deposited before block-table rebinding; promoted layers are force-loaded before compute; scheduler applies the rebalance atomically | migration tests, hash controls, transfer validation | Complete |
 | Token Deposit | EngineCore FIFO paces sync/async frontend output, feeds its actual per-request backlog into planner slack, and flushes the remaining FIFO deposit when generation completes | final-burst/FIFO/routing tests, token traces, forced-offload validation | Complete, cadence rather than hard per-token guarantee |
 | Layer load barrier | A transfer-stream event is awaited by the compute stream before the corresponding KV update; D2H waits for layer compute | runtime/layer-store tests and byte validation | Complete |
@@ -48,6 +48,20 @@ and separates tested behavior from unsupported combinations.
   all-resident OrbitFlow layout has a different physical-capacity envelope
   from stock vLLM's all-layers-per-block layout. This is a layout tradeoff, not
   evidence that full-resident OrbitFlow equals stock capacity.
+- The paper's `removable cache` evicts a paused request's GPU blocks lazily,
+  layer by layer, only when the space is actually needed, and the V0 prototype
+  implements that in its own cache engine. This port deposits the victim's
+  resident layers in one transaction instead. Three V1 properties make lazy
+  eviction infeasible without adding OrbitFlow-specific state to vLLM core:
+  KV movement is only reachable from a forward pass and a paused request has
+  none, so its deposit must ride another request's pass; V1's
+  `KVCacheManager` has no partially-allocated non-running ownership state;
+  and detachment is a TP-wide transaction that must complete on every rank
+  before blocks return to the pool, so per-layer eviction would need one such
+  transaction per layer while contending with the block pool. Resume remains
+  recomputation-free, but resume cost is not comparable with the paper's
+  incremental-eviction figures.
+
 - Batched DMA is one driver submission containing all contiguous request runs
   **for one layer**. Layer dependencies still require separate per-layer
   submissions; claiming one transfer call for an entire model pass would be
@@ -62,9 +76,12 @@ The tested port supports TP (validated at TP=2 and TP=4), compiled V1 execution,
 Llama-3.1-8B and Qwen2.5-7B geometries, CPU offload, and the optional NVMe tier.
 The connector also accepts eager execution, although this campaign does not
 use a separate eager performance treatment.
-The connector rejects pipeline parallelism, speculative decoding, and vLLM
-prefix caching. Token Deposit additionally rejects data parallel size greater
-than one. These are explicit compatibility limits, not missing mechanisms from
+The connector rejects pipeline parallelism and vLLM prefix caching. Token
+Deposit additionally rejects data parallel size greater than one. Speculative
+decoding is limited to the target-KV-only `ngram` and `ngram_gpu` proposers;
+model-based proposers remain disabled. Heterogeneous per-layer KV page sizes
+and vLLM async scheduling are supported; `docs/features/orbitflow_v1.md` is
+the authoritative statement of the current boundary. These are explicit compatibility limits, not missing mechanisms from
 the paper's evaluated single-pipeline active-request design.
 
 ## Evidence boundary

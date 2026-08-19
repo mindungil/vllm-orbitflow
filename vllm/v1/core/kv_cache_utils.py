@@ -102,7 +102,12 @@ def _get_kv_connector_class(vllm_config: VllmConfig):
         return None
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
-    return KVConnectorFactory.get_connector_class(transfer_config)
+    try:
+        return KVConnectorFactory.get_connector_class(transfer_config)
+    except Exception:
+        # KV cache layout must not depend on importing the connector module.
+        # A bad connector path is reported when the connector is constructed.
+        return None
 
 
 def init_none_hash(hash_fn: Callable[[Any], bytes]):

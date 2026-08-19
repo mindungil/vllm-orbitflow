@@ -97,6 +97,7 @@ def _mock_orbitflow_config():
     config = _mock_vllm_config()
     config.kv_transfer_config = MagicMock()
     config.kv_transfer_config.kv_connector = "OrbitFlowConnector"
+    config.kv_transfer_config.kv_connector_module_path = None
     config.kv_transfer_config.kv_connector_extra_config = {}
     return config
 
