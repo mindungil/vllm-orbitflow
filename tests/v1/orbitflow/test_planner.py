@@ -1820,6 +1820,8 @@ def test_scheduler_pause_detach_transitions_to_cpu_paused() -> None:
     scheduler._controller = Mock()
     scheduler._pause_generation = {"r": 1}
     scheduler._pause_num_computed_tokens = {"r": 17}
+    # Engine output applied after the pause request advanced the victim.
+    scheduler._requests = {"r": SimpleNamespace(num_computed_tokens=19)}
 
     scheduler.mark_pause_detached({"r": (2, 3)})
 
@@ -1832,25 +1834,30 @@ def test_scheduler_pause_detach_transitions_to_cpu_paused() -> None:
         "blocks_freed",
         request_id="r",
         generation=1,
-        num_computed_tokens=17,
+        num_computed_tokens=19,
+        requested_num_computed_tokens=17,
         gpu_blocks_freed=2,
         staging_assignments_released=3,
     )
+
+    # The detach-time extent, not the provisional pause-request value, is what
+    # the resume guard compares against.
+    assert scheduler._pause_num_computed_tokens["r"] == 19
 
     scheduler._resume_requested_request_ids.add("r")
     assert scheduler.take_resume_requests() == ("r",)
     assert scheduler._cpu_paused_request_ids == set()
     assert scheduler._resume_allocating_request_ids == {"r"}
 
-    scheduler.mark_resume_allocated({"r": (4, 3, 17)})
+    scheduler.mark_resume_allocated({"r": (4, 3, 19)})
 
     assert scheduler._resume_allocating_request_ids == set()
     scheduler._controller.record_runtime_event.assert_called_with(
         "restore_allocated",
         request_id="r",
         generation=1,
-        num_computed_tokens=17,
-        pause_num_computed_tokens=17,
+        num_computed_tokens=19,
+        pause_num_computed_tokens=19,
         gpu_blocks_allocated=4,
         staging_assignments_allocated=3,
     )

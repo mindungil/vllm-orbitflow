@@ -560,6 +560,10 @@ class OrbitFlowConnectorScheduler:
         generation = self._pause_generation.get(req_id, 0) + 1
         self._pause_generation[req_id] = generation
         tracked = self._requests.get(req_id)
+        # Provisional only. Engine output for the step already in flight has
+        # not been applied yet, so this can lag the victim's real progress.
+        # mark_pause_detached() re-reads the authoritative value once the D2H
+        # transaction has completed on every rank.
         num_computed_tokens = int(getattr(tracked, "num_computed_tokens", 0))
         self._pause_num_computed_tokens[req_id] = num_computed_tokens
         groups = self._request_block_ids.get(req_id, ())
@@ -687,11 +691,24 @@ class OrbitFlowConnectorScheduler:
             self._locked_gpu_layers[req_id] = ()
             self._applying_migrations.pop(req_id, None)
             self._migration_cooldown.discard(req_id)
+            requested_tokens = self._pause_num_computed_tokens.get(req_id, 0)
+            # The deposited KV covers everything written before the D2H, which
+            # includes tokens the in-flight step contributed after the pause was
+            # requested. Anchor the resume guard here so it only fires on drift
+            # that happens once the KV already lives on the host.
+            tracked = getattr(self, "_requests", {}).get(req_id)
+            deposited_tokens = (
+                int(tracked.num_computed_tokens)
+                if tracked is not None
+                else requested_tokens
+            )
+            self._pause_num_computed_tokens[req_id] = deposited_tokens
             self._controller.record_runtime_event(
                 "blocks_freed",
                 request_id=req_id,
                 generation=self._pause_generation.get(req_id, 0),
-                num_computed_tokens=self._pause_num_computed_tokens.get(req_id, 0),
+                num_computed_tokens=deposited_tokens,
+                requested_num_computed_tokens=requested_tokens,
                 gpu_blocks_freed=resident_blocks,
                 staging_assignments_released=staging_blocks,
             )
