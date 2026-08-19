@@ -28,7 +28,10 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
 )
 from vllm.v1.orbitflow.config import get_orbitflow_extra_config
-from vllm.v1.orbitflow.layer_store import OrbitFlowLayerStore
+from vllm.v1.orbitflow.layer_backend import (
+    OrbitFlowLayerBackend,
+    resolve_layer_backend,
+)
 from vllm.v1.orbitflow.metadata import (
     OrbitFlowConnectorMetadata,
     OrbitFlowWorkerMetadata,
@@ -152,7 +155,7 @@ class OrbitFlowConnector(
         super().__init__(vllm_config, role, kv_cache_config)
         self.connector_scheduler: OrbitFlowConnectorScheduler | None = None
         self._layer_pipeline: OrbitFlowLayerPipeline | None = None
-        self._layer_store: OrbitFlowLayerStore | None = None
+        self._layer_store: OrbitFlowLayerBackend | None = None
 
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OrbitFlowConnectorScheduler(
@@ -174,15 +177,20 @@ class OrbitFlowConnector(
             cpu_cache_bytes = int(extra_config["cpu_bytes_to_use"]) // (
                 vllm_config.parallel_config.world_size
             )
-        self._layer_store = OrbitFlowLayerStore(
-            layer_names,
-            num_resident_layers,
-            kv_cache_config.num_blocks,
-            bool(extra_config.get("validate_transfers", False)),
-            int(cpu_cache_bytes) if cpu_cache_bytes is not None else None,
-            extra_config.get("nvme_path"),
-            int(extra_config.get("nvme_bytes", 0)),
-            bool(extra_config.get("coalesce_transfers", True)),
+        # OrbitFlow's own data plane is the default. `layer_backend` swaps it
+        # for another OrbitFlowLayerBackend without touching the planner.
+        backend_cls = resolve_layer_backend(extra_config.get("layer_backend"))
+        self._layer_store = backend_cls(
+            layer_names=layer_names,
+            num_resident_layers=num_resident_layers,
+            num_gpu_blocks=kv_cache_config.num_blocks,
+            validate_transfers=bool(extra_config.get("validate_transfers", False)),
+            cpu_cache_bytes=(
+                int(cpu_cache_bytes) if cpu_cache_bytes is not None else None
+            ),
+            nvme_path=extra_config.get("nvme_path"),
+            nvme_bytes=int(extra_config.get("nvme_bytes", 0)),
+            coalesce_transfers=bool(extra_config.get("coalesce_transfers", True)),
         )
         self._layer_pipeline = OrbitFlowLayerPipeline(
             layer_names,

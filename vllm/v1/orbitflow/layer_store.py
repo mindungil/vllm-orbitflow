@@ -12,6 +12,7 @@ from vllm import _custom_ops as ops
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.orbitflow.layer_backend import OrbitFlowLayerBackend
 from vllm.v1.orbitflow.profiler import (
     OrbitFlowProfile,
     OrbitFlowRuntimeProfiler,
@@ -59,7 +60,7 @@ class LayerKVRegion:
         return self.blocks.stride(0) * self.blocks.element_size()
 
 
-class OrbitFlowLayerStore:
+class OrbitFlowLayerStore(OrbitFlowLayerBackend):
     """Pinned-CPU backing for layer-reused GPU staging blocks."""
 
     def __init__(

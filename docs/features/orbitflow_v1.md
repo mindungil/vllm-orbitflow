@@ -138,7 +138,13 @@ Useful connector settings:
 - `profile_ewma_alpha`: runtime-profile feedback smoothing;
 - `min_migration_remaining_tokens`: suppress residence migrations that cannot
   amortize before a nearly finished decode completes (default `32`);
-- `cpu_cache_bytes`, `nvme_path`, `nvme_bytes`: CPU/NVMe tier budgets.
+- `cpu_cache_bytes`, `nvme_path`, `nvme_bytes`: CPU/NVMe tier budgets;
+- `layer_backend`: qualified name of the `OrbitFlowLayerBackend` that
+  performs the layer transfers. Defaults to OrbitFlow's own pinned-CPU and
+  NVMe data plane, `vllm.v1.orbitflow.layer_store.OrbitFlowLayerStore`.
+  The planner addresses this interface with request IDs and layer names
+  only, so an alternative data plane can be measured against the default
+  without changing placement policy.
 
 `cpu_bytes_to_use` and `cpu_bytes_to_use_per_rank` remain accepted as
 compatibility aliases for `cpu_cache_bytes`.

@@ -6,6 +6,11 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from vllm.v1.orbitflow.layer_backend import (
+    DEFAULT_LAYER_BACKEND,
+    OrbitFlowLayerBackend,
+    resolve_layer_backend,
+)
 from vllm.v1.orbitflow.layer_store import LayerKVRegion, OrbitFlowLayerStore
 
 
@@ -244,3 +249,32 @@ def test_nvme_spill_and_reload(tmp_path) -> None:
     assert first not in store._cpu
     assert first in store._nvme
     assert torch.equal(store._get_cpu(first), torch.arange(4, dtype=torch.float32))
+
+
+def test_layer_backend_defaults_to_the_orbitflow_data_plane() -> None:
+    assert resolve_layer_backend(None) is OrbitFlowLayerStore
+    assert resolve_layer_backend(DEFAULT_LAYER_BACKEND) is OrbitFlowLayerStore
+    assert issubclass(OrbitFlowLayerStore, OrbitFlowLayerBackend)
+
+
+def test_layer_backend_covers_the_whole_connector_call_surface() -> None:
+    # The connector must not reach past this interface into a concrete backend.
+    assert OrbitFlowLayerBackend.__abstractmethods__ == frozenset(
+        {
+            "register_kv_caches",
+            "begin_batch",
+            "start_load_layer",
+            "wait_for_layer",
+            "store_layer",
+            "wait_for_pending_saves",
+            "collect_profile",
+            "take_completed_deposit_transactions",
+            "take_executed_resume_transactions",
+            "take_executed_request_ids",
+        }
+    )
+
+
+def test_layer_backend_rejects_a_class_outside_the_interface() -> None:
+    with pytest.raises(TypeError, match="OrbitFlowLayerBackend"):
+        resolve_layer_backend("vllm.v1.orbitflow.planner.OrbitFlowPlanner")
