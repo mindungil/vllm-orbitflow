@@ -388,7 +388,24 @@ class OrbitFlowConnectorScheduler:
             (*physical.paused_request_ids, *physical.admission_deferred_request_ids)
         )
         self._held_request_ids = held_request_ids
+        # A pause deposit rides another request's forward pass. If no other
+        # request will execute, the D2H can never complete, the victim never
+        # reaches the CPU-paused set, and the engine schedules empty batches
+        # forever. Keep such a victim running instead.
+        carriers = (
+            {request.request_id for request in physical.requests}
+            - set(physical.paused_request_ids)
+            - self._pause_depositing_request_ids
+        )
         for req_id in physical.paused_request_ids:
+            if not carriers:
+                logger.warning(
+                    "OrbitFlow keeping %s running: no request can carry its "
+                    "pause deposit",
+                    req_id,
+                )
+                self._held_request_ids.discard(req_id)
+                continue
             if (
                 req_id in self._request_block_ids
                 and req_id not in self._pause_depositing_request_ids
