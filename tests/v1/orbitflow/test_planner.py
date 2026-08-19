@@ -183,6 +183,26 @@ def test_auto_falls_back_through_registered_backends(monkeypatch) -> None:
     )
 
 
+def test_gurobi_reports_proven_infeasibility() -> None:
+    planner = OrbitFlowPlanner(
+        OrbitFlowConfig(
+            num_layers=4,
+            gpu_capacity_bytes=100,
+            solver_backend="gurobi",
+            solver_timeout_ms=1_000,
+        )
+    )
+
+    result = solve_with_backend(
+        planner,
+        "gurobi",
+        [profile("request", kv_bytes=100)],
+    )
+
+    assert result.selection is None
+    assert result.status == "infeasible"
+
+
 def test_scheduler_accepts_distinct_layer_page_sizes() -> None:
     small = FullAttentionSpec(
         block_size=16,

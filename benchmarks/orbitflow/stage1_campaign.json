@@ -14,7 +14,7 @@
     "num_staging_banks": 4,
     "prefetch_distance": 3,
     "max_num_batched_tokens": 16384,
-    "solver_backend": "highs",
+    "solver_backend": "gurobi",
     "solver_timeout_ms": 1500,
     "min_migration_remaining_tokens": 0
   },

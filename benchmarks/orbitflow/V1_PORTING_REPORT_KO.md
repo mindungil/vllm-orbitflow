@@ -240,10 +240,10 @@ deadline을 사용한다. solver는 OrbitFlow 내부 `SolverBackend` 계약으�
 Gurobi, HiGHS, bounded search다. 따라서 운영자가 요청하지 않은 solver 전환으로
 성능이나 실험 의미가 조용히 바뀌지 않는다.
 
-Stage 1 publication campaign은 동일 MILP를 SciPy/HiGHS로 푸는 `highs` backend와
-1,500 ms shared deadline을 계속 명시적으로 고정한다. auditor는 optimal solve 또는
-MILP가 infeasible임을 증명한 뒤 적용되는 final-request liveness fallback만
-승인한다. 이 campaign은 100 ms hard-deadline 재현을 주장하지 않는다.
+Stage 1 publication campaign도 `gurobi` backend와 1,500 ms shared deadline을
+명시적으로 고정한다. auditor는 Gurobi가 optimal solve 또는 MILP infeasibility를
+증명한 뒤 적용되는 final-request liveness fallback만 승인하며 다른 backend 실행을
+거부한다. 이 campaign은 100 ms hard-deadline 재현을 주장하지 않는다.
 
 ## 5. 다른 선택지와 채택하지 않은 이유
 

@@ -168,6 +168,7 @@ class GurobiSolverBackend(SolverBackend):
             remaining = problem.deadline - time.perf_counter()
             if remaining <= 0:
                 return SolverResult(None, "deadline_no_incumbent")
+            model.Params.MIPGap = 0.0
             model.Params.TimeLimit = remaining
             model.optimize()
         except gp.GurobiError as exc:
@@ -177,7 +178,11 @@ class GurobiSolverBackend(SolverBackend):
                 f"Gurobi could not solve the OrbitFlow placement model: {exc}",
             ) from exc
         if model.SolCount == 0:
-            return SolverResult(None, "no_incumbent")
+            if model.Status == GRB.INFEASIBLE:
+                return SolverResult(None, "infeasible")
+            if model.Status == GRB.TIME_LIMIT:
+                return SolverResult(None, "deadline_no_incumbent")
+            return SolverResult(None, f"gurobi_status_{model.Status}")
         chosen = tuple(
             options[max(range(len(options)), key=lambda c: x[r, c].X)]
             for r, options in enumerate(candidates)

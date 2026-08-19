@@ -294,11 +294,10 @@ IPC와 scheduler jitter까지 제거하는 hard deadline 보장은 아니다.
 예측 계산·전송 지연, 요청별 SLO, KV 증가량과 Token Deposit slack을 함께
 만족시키는 배치를 찾는다.
 
-Stage 1 publication 경로는 SciPy/HiGHS MILP backend와 전체 solve에 공유되는
-1,500 ms deadline을 고정한다. 작은 문제에서는 exhaustive search와 결과를
-교차 검증했고, Gurobi를 사용할 수 있는 환경에서는 동일 제약의 결과를 비교할 수
-있게 했다. Gurobi 라이선스 유무에 따라 실험 의미가 바뀌지 않도록 HiGHS를 최종
-고정 backend로 선택했다.
+Stage 1 publication 경로는 Gurobi MILP backend와 전체 solve에 공유되는
+1,500 ms deadline을 고정한다. 작은 문제에서는 HiGHS와 exhaustive search를
+사용해 동일 제약의 결과를 교차 검증한다. HiGHS와 bounded search는 비교·이식성
+backend로 남지만 publication 결과에는 자동 fallback으로 개입하지 않는다.
 
 timeout에서 얻은 불완전한 incumbent를 성공한 최종 해처럼 사용하지 않는다.
 정상적인 optimal 결과 또는 infeasibility가 확인된 뒤 적용하는 제한적 liveness

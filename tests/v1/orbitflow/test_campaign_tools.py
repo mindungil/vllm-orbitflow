@@ -248,7 +248,12 @@ def test_sharding_allows_correctness_or_explicitly_qualified_hardware() -> None:
 
 def test_stage1_publication_campaign_uses_full_orbitflow_treatments() -> None:
     spec = json.loads(Path("benchmarks/orbitflow/stage1_campaign.json").read_text())
-    assert len(expand_runs(spec, None)) == 384
+    all_runs = expand_runs(spec, None)
+    assert len(all_runs) == 384
+    assert all(
+        run["command"][run["command"].index("--solver-backend") + 1] == "gurobi"
+        for run in all_runs
+    )
 
     correctness = expand_runs(spec, {"correctness"})
     assert len(correctness) == 12
@@ -621,7 +626,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
             "trace_file": str(trace_input),
             "slo_profile_file": str(profile_input),
             "effective_planning_policy": "orbitflow",
-            "solver_backend": "highs",
+            "solver_backend": "gurobi",
         },
         "manifest": {
             "command": command,
@@ -642,14 +647,14 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
         json.dumps(
             {
                 "planning_policy": "orbitflow",
-                "configured_solver_backend": "highs",
+                "configured_solver_backend": "gurobi",
                 "events": [
                     {
                         "event": "solve",
                         "status": "ok",
-                        "solver_backend": "highs",
+                        "solver_backend": "gurobi",
                         "solver_status": "optimal",
-                        "solver_attempts": [["highs", "optimal"]],
+                        "solver_attempts": [["gurobi", "optimal"]],
                     },
                     {
                         "event": "solve",
@@ -669,7 +674,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
         json.dumps(
             {
                 "planning_policy": "orbitflow",
-                "configured_solver_backend": "highs",
+                "configured_solver_backend": "gurobi",
                 "events": [
                     {
                         "event": "solve",
@@ -677,7 +682,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
                         "solver_backend": "capacity_fallback",
                         "solver_status": "exhaustive_optimal",
                         "solver_attempts": [
-                            ["highs", "highs_status_2"],
+                            ["gurobi", "infeasible"],
                             ["capacity_fallback", "exhaustive_optimal"],
                         ],
                     }
@@ -691,7 +696,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
         json.dumps(
             {
                 "planning_policy": "orbitflow",
-                "configured_solver_backend": "highs",
+                "configured_solver_backend": "gurobi",
                 "events": [
                     {
                         "event": "solve",
@@ -699,7 +704,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
                         "solver_backend": "capacity_fallback",
                         "solver_status": "deadline_incumbent",
                         "solver_attempts": [
-                            ["highs", "deadline_no_incumbent"],
+                            ["gurobi", "deadline_no_incumbent"],
                             ["capacity_fallback", "deadline_incumbent"],
                         ],
                     }
@@ -715,7 +720,7 @@ def test_stage1_result_audit_pins_the_resolved_solver_backend(tmp_path) -> None:
         json.dumps(
             {
                 "planning_policy": "orbitflow",
-                "configured_solver_backend": "highs",
+                "configured_solver_backend": "gurobi",
                 "events": [
                     {
                         "event": "solve",
@@ -739,14 +744,14 @@ def test_stage1_audit_requires_a_complete_physical_pause_transaction(
     planner_trace = tmp_path / "planner.json"
     common = {
         "planning_policy": "orbitflow",
-        "configured_solver_backend": "highs",
+        "configured_solver_backend": "gurobi",
     }
     solve = {
         "event": "solve",
         "status": "ok",
-        "solver_backend": "highs",
+        "solver_backend": "gurobi",
         "solver_status": "optimal",
-        "solver_attempts": [["highs", "optimal"]],
+        "solver_attempts": [["gurobi", "optimal"]],
     }
     transaction = [
         {
@@ -802,7 +807,7 @@ def test_stage1_audit_requires_a_complete_physical_pause_transaction(
         audit_planner_trace(
             planner_trace,
             "orbitflow",
-            "highs",
+            "gurobi",
             require_pause_transaction=True,
         )
         == []
@@ -813,7 +818,7 @@ def test_stage1_audit_requires_a_complete_physical_pause_transaction(
     errors = audit_planner_trace(
         planner_trace,
         "orbitflow",
-        "highs",
+        "gurobi",
         require_pause_transaction=True,
     )
     assert any("positive freed/restored GPU blocks" in error for error in errors)
@@ -824,7 +829,7 @@ def test_stage1_audit_requires_a_complete_physical_pause_transaction(
     errors = audit_planner_trace(
         planner_trace,
         "orbitflow",
-        "highs",
+        "gurobi",
         require_pause_transaction=True,
     )
     assert any("computed-token state" in error for error in errors)
@@ -835,7 +840,7 @@ def test_stage1_audit_requires_a_complete_physical_pause_transaction(
     errors = audit_planner_trace(
         planner_trace,
         "orbitflow",
-        "highs",
+        "gurobi",
         require_pause_transaction=True,
     )
     assert any("all-rank TP deposit barrier" in error for error in errors)

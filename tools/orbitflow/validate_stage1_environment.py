@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--solver-backend",
         choices=("auto", "gurobi", "highs", "search"),
-        default="auto",
+        default="gurobi",
     )
     parser.add_argument(
         "--hf-cache",
@@ -242,7 +242,43 @@ def main() -> None:
         os.environ.get("VLLM_USE_FLASHINFER_SAMPLER") == "0",
         os.environ.get("VLLM_USE_FLASHINFER_SAMPLER"),
     )
-    if args.solver_backend == "highs":
+    if args.solver_backend == "gurobi":
+        solver_observed: dict[str, Any] = {}
+        try:
+            import gurobipy as gp
+            from gurobipy import GRB
+        except ImportError as error:
+            solver_observed = {
+                "error_type": type(error).__name__,
+                "error": str(error),
+            }
+            solver_passed = False
+        else:
+            try:
+                model = gp.Model("orbitflow_stage1_preflight")
+                model.Params.OutputFlag = 0
+                variable = model.addVar(vtype=GRB.BINARY, name="x")
+                model.setObjective(variable, GRB.MAXIMIZE)
+                model.optimize()
+                solver_observed = {
+                    "gurobipy": ".".join(str(value) for value in gp.gurobi.version()),
+                    "status": int(model.Status),
+                    "solution_count": int(model.SolCount),
+                }
+                solver_passed = (
+                    model.Status == GRB.OPTIMAL
+                    and model.SolCount == 1
+                    and variable.X == 1.0
+                )
+            except gp.GurobiError as error:
+                solver_observed = {
+                    "gurobipy": ".".join(str(value) for value in gp.gurobi.version()),
+                    "error_type": type(error).__name__,
+                    "error": str(error),
+                }
+                solver_passed = False
+        add_check(checks, "gurobi_milp_backend", solver_passed, solver_observed)
+    elif args.solver_backend == "highs":
         solver_observed: dict[str, Any] = {}
         try:
             import scipy

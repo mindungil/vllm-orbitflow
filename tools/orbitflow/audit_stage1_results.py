@@ -173,9 +173,7 @@ def audit_planner_trace(
                     "pause_num_computed_tokens"
                 )
                 == token_values[0]
-                and by_name.get("resumed", {}).get(
-                    "resume_start_num_computed_tokens"
-                )
+                and by_name.get("resumed", {}).get("resume_start_num_computed_tokens")
                 == token_values[0]
                 and isinstance(resumed_tokens, int)
                 and resumed_tokens >= token_values[0]
@@ -190,14 +188,10 @@ def audit_planner_trace(
             full_deposit_accounted = (
                 isinstance(expected_d2h_bytes, int)
                 and expected_d2h_bytes > 0
-                and by_name.get("pause_requested", {}).get(
-                    "expected_d2h_bytes"
-                )
+                and by_name.get("pause_requested", {}).get("expected_d2h_bytes")
                 == expected_d2h_bytes
             )
-            allocated = by_name.get("restore_allocated", {}).get(
-                "gpu_blocks_allocated"
-            )
+            allocated = by_name.get("restore_allocated", {}).get("gpu_blocks_allocated")
             staging_release = by_name.get("blocks_freed", {}).get(
                 "staging_assignments_released"
             )
@@ -254,11 +248,18 @@ def audit_planner_trace(
                 "planner trace used unexpected optimization backends: "
                 f"{sorted(unexpected)}"
             )
+        proven_infeasible_status = {
+            "gurobi": "infeasible",
+            "highs": "highs_status_2",
+        }.get(expected_solver_backend)
+        accepted_statuses = {"optimal"}
+        if proven_infeasible_status is not None:
+            accepted_statuses.add(proven_infeasible_status)
         failed_backend_attempts = [
             attempt
             for attempt in attempts
             if attempt[0] == expected_solver_backend
-            and attempt[1] not in {"optimal", "highs_status_2"}
+            and attempt[1] not in accepted_statuses
         ]
         if failed_backend_attempts:
             errors.append(
@@ -285,7 +286,7 @@ def audit_planner_trace(
             if final_backend == "capacity_fallback" and len(event_attempts) >= 2:
                 prior, fallback = event_attempts[-2:]
                 if (
-                    prior == [expected_solver_backend, "highs_status_2"]
+                    prior == [expected_solver_backend, proven_infeasible_status]
                     and fallback[0] == "capacity_fallback"
                 ):
                     # The MILP proved the final runnable set SLO/capacity
@@ -482,16 +483,12 @@ def main() -> None:
     # are required. The broader stock-vs-OrbitFlow correctness pair exercises
     # different admission/batch shapes; there, bitwise D2H/H2D validation is
     # the relevant invariant and exact greedy continuation is not.
-    for treatment_name, control_name in (
-        ("pause-transaction", "pause-stock-control"),
-    ):
+    for treatment_name, control_name in (("pause-transaction", "pause-stock-control"),):
         for run_id, treatment in tuple(results_by_run_id.items()):
             marker = f"__{treatment_name}__"
             if marker not in run_id:
                 continue
-            control_id = run_id.replace(
-                marker, f"__{control_name}__", 1
-            )
+            control_id = run_id.replace(marker, f"__{control_name}__", 1)
             record = records_by_run_id[run_id]
             control = results_by_run_id.get(control_id)
             if control is None:

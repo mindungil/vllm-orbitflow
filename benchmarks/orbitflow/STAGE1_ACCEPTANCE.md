@@ -42,7 +42,7 @@ engine-induced differences.
   mismatch transitions.
 - [ ] Report planner submit, wait, stale-plan, and end-to-end overhead
   distributions, not only solver-internal time.
-- [x] Pin the publication solver to SciPy/HiGHS with one 1,500 ms shared
+- [x] Pin the publication solver to Gurobi with one 1,500 ms shared
   deadline, record resolved backend/status/version in every planner trace, and
   reject non-optimal time-limit incumbents in the result auditor. This is not a
   100 ms hard-deadline claim.

@@ -8,7 +8,7 @@ and separates tested behavior from unsupported combinations.
 ## Mechanism completion matrix
 
 | Paper mechanism | vLLM V1 realization | Verification | Status |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Per-request layer residence | One HMA KV group per attention layer, request-specific resident sets, and request-disjoint staging banks in `OrbitFlowKVCacheCoordinator` and `OrbitFlowStagingBlockManager` | planner, block-manager, scheduler tests; forced-offload GPU runs | Complete |
 | Request-wise prefetch distance | `OrbitFlowPlanner` chooses a candidate distance per request; `OrbitFlowLayerPipeline` triggers each load at `target_layer - distance` | request-wise runtime tests and 8K/16K/32K ablation | Complete |
 | Batch-uniform ablation | `uniform_prefetch_distance` constrains all offloaded requests to one distance in the Gurobi, HiGHS, and search backends | planner tests and three repeated long-context runs | Complete |
@@ -32,8 +32,9 @@ and separates tested behavior from unsupported combinations.
   policy axes directly: request-wise versus batch-uniform distance. It supports
   Gurobi, a SciPy/HiGHS formulation cross-validated against Gurobi and exhaustive
   search on small problems, and a bounded-search portability backend. Stage 1
-  pins HiGHS with a 1,500 ms shared planner deadline and requires an optimal
-  result in the artifact audit. Its flow-window, KV-growth, SLO, and capacity
+  pins Gurobi with a 1,500 ms shared planner deadline and requires an optimal
+  result or proven infeasibility in the artifact audit. Its flow-window,
+  KV-growth, SLO, and capacity
   constraints are semantic equivalents, not class-for-class copies of prototype
   solver names.
 - `get_num_new_matched_tokens()` deliberately returns zero. OrbitFlow keeps an
