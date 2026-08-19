@@ -202,7 +202,10 @@ class OrbitFlowConnectorScheduler:
 
     def build_connector_meta(self, scheduler_output) -> OrbitFlowConnectorMetadata:
         self._update_request_block_ids(scheduler_output)
-        for req_id in scheduler_output.finished_req_ids:
+        for req_id in (
+            *scheduler_output.finished_req_ids,
+            *(scheduler_output.preempted_req_ids or ()),
+        ):
             self._locked_gpu_layers.pop(req_id, None)
             self._pending_migrations.pop(req_id, None)
             self._ready_migrations.pop(req_id, None)
@@ -266,7 +269,10 @@ class OrbitFlowConnectorScheduler:
                 for req_id, groups in self._request_block_ids.items()
                 if req_id in metadata_ids
             },
-            finished_request_ids=set(scheduler_output.finished_req_ids),
+            released_request_ids=(
+                set(scheduler_output.finished_req_ids)
+                | set(scheduler_output.preempted_req_ids or ())
+            ),
             migration_deposit_layers=active_deposits,
             pause_deposit_generations={
                 req_id: self._pause_generation.get(req_id, 0)
@@ -1191,6 +1197,12 @@ class OrbitFlowConnectorScheduler:
                 for current, new in zip(groups, new_groups):
                     current.extend(new)
         for req_id in scheduler_output.finished_req_ids:
+            self._request_block_ids.pop(req_id, None)
+        # V1 preemption frees the request's blocks and resets its computed
+        # tokens. Keeping the stale block list would let the pool hand those
+        # same blocks to another request while OrbitFlow still attributes them
+        # here, which surfaces as a staging alias within a layer.
+        for req_id in scheduler_output.preempted_req_ids or ():
             self._request_block_ids.pop(req_id, None)
 
     def _build_profiles(self, scheduler_output) -> list[RequestProfile]:

@@ -791,6 +791,7 @@ def test_scheduler_checkpoints_trace_when_last_request_finishes() -> None:
             req_ids=[], new_block_ids=[], resumed_req_ids=set()
         ),
         finished_req_ids={"done"},
+        preempted_req_ids=None,
         num_scheduled_tokens={},
     )
 

@@ -14,7 +14,7 @@ from vllm.v1.orbitflow.types import BatchPlacement
 class OrbitFlowConnectorMetadata(KVConnectorMetadata):
     placement: BatchPlacement | None = None
     request_block_ids: dict[str, tuple[tuple[int, ...], ...]] | None = None
-    finished_request_ids: set[str] | None = None
+    released_request_ids: set[str] | None = None
     migration_deposit_layers: dict[str, tuple[int, ...]] | None = None
     pause_deposit_generations: dict[str, int] | None = None
     resume_generations: dict[str, int] | None = None

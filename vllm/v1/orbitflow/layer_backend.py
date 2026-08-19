@@ -35,7 +35,7 @@ class OrbitFlowLayerBackend(ABC):
     def begin_batch(
         self,
         request_blocks: dict[str, tuple[tuple[int, ...], ...]],
-        finished_request_ids: set[str],
+        released_request_ids: set[str],
         resident_layers: dict[str, frozenset[int]],
         migration_deposit_layers: dict[str, tuple[int, ...]],
         pause_deposit_generations: dict[str, int] | None = None,

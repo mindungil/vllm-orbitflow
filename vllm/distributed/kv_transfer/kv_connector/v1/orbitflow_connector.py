@@ -212,7 +212,7 @@ class OrbitFlowConnector(
             placement = self._connector_metadata.placement
             self._layer_store.begin_batch(
                 self._connector_metadata.request_block_ids,
-                self._connector_metadata.finished_request_ids or set(),
+                self._connector_metadata.released_request_ids or set(),
                 {
                     request.request_id: frozenset(request.gpu_layers)
                     for request in placement.requests

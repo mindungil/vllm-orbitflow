@@ -142,7 +142,7 @@ class OrbitFlowLayerStore(OrbitFlowLayerBackend):
     def begin_batch(
         self,
         request_blocks: dict[str, tuple[tuple[int, ...], ...]],
-        finished_request_ids: set[str],
+        released_request_ids: set[str],
         resident_layers: dict[str, frozenset[int]],
         migration_deposit_layers: dict[str, tuple[int, ...]],
         pause_deposit_generations: dict[str, int] | None = None,
@@ -150,7 +150,7 @@ class OrbitFlowLayerStore(OrbitFlowLayerBackend):
         request_valid_prefix_blocks: dict[str, int] | None = None,
         request_dirty_block_ranges: dict[str, tuple[int, int]] | None = None,
     ) -> None:
-        topology_changed = bool(finished_request_ids)
+        topology_changed = bool(released_request_ids)
         for req_id, groups in request_blocks.items():
             previous = self._request_blocks.get(req_id)
             if previous is None or any(
@@ -163,7 +163,7 @@ class OrbitFlowLayerStore(OrbitFlowLayerBackend):
         # fully asynchronous across scheduler steps.
         if topology_changed and self._stream is not None:
             self._stream.synchronize()
-        for req_id in finished_request_ids:
+        for req_id in released_request_ids:
             self.release(req_id)
         old_blocks = dict(self._request_blocks)
         old_residence = dict(self._resident_layers)
