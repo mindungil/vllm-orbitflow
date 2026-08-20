@@ -678,6 +678,23 @@ class Scheduler(SchedulerInterface):
                         not in self._kv_reconfig_restoring_req_ids
                     ]
                     if not preemption_candidates:
+                        # Every running request is restoring, so nothing can be
+                        # preempted and nothing gets scheduled. A restoration
+                        # only completes during a forward pass, so waiting here
+                        # never resolves. Return one restore to the detached
+                        # state instead; its KV stays on the host and no tokens
+                        # are recomputed.
+                        restoring = [
+                            candidate
+                            for candidate in self.running
+                            if candidate.request_id
+                            in self._kv_reconfig_restoring_req_ids
+                        ]
+                        if restoring:
+                            self._rollback_kv_cache_resume_allocation(
+                                restoring[-1], "restore_starvation"
+                            )
+                            restore_allocation_rolled_back = True
                         break
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(

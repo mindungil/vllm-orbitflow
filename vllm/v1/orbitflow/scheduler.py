@@ -808,10 +808,19 @@ class OrbitFlowConnectorScheduler:
             )
 
     def rollback_resume_allocation(self, request_id: str, reason: str) -> None:
-        """Fail closed without losing the detached KV or computed-token state."""
-        if request_id not in self._resume_allocating_request_ids:
+        """Fail closed without losing the detached KV or computed-token state.
+
+        The core can roll back either an in-flight allocation or a restore that
+        already passed ``mark_resume_allocated``. Both must return to the
+        CPU-paused set, otherwise the request is tracked as neither resuming nor
+        paused and the planner stops seeing it.
+        """
+        if (
+            request_id not in self._resume_allocating_request_ids
+            and request_id not in self._pause_generation
+        ):
             return
-        self._resume_allocating_request_ids.remove(request_id)
+        self._resume_allocating_request_ids.discard(request_id)
         self._cpu_paused_request_ids.add(request_id)
         self._controller.record_runtime_event(
             "restore_allocation_failed",

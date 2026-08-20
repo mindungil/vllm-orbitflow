@@ -1927,6 +1927,36 @@ def test_scheduler_resume_allocation_failure_returns_to_cpu_pause() -> None:
     )
 
 
+def test_scheduler_rollback_after_allocation_returns_to_cpu_pause() -> None:
+    # A restore that already passed mark_resume_allocated is no longer in
+    # _resume_allocating_request_ids. Rolling it back must still park it on CPU,
+    # or it is tracked as neither resuming nor paused and the planner loses it.
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._cpu_paused_request_ids = set()
+    scheduler._resume_allocating_request_ids = set()
+    scheduler._pause_generation = {"r": 2}
+    scheduler._pause_num_computed_tokens = {"r": 31}
+    scheduler._controller = Mock()
+
+    scheduler.rollback_resume_allocation("r", "restore_starvation")
+
+    assert scheduler._cpu_paused_request_ids == {"r"}
+
+
+def test_scheduler_rollback_ignores_an_unpaused_request() -> None:
+    scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
+    scheduler._cpu_paused_request_ids = set()
+    scheduler._resume_allocating_request_ids = set()
+    scheduler._pause_generation = {}
+    scheduler._pause_num_computed_tokens = {}
+    scheduler._controller = Mock()
+
+    scheduler.rollback_resume_allocation("never-paused", "restore_starvation")
+
+    assert scheduler._cpu_paused_request_ids == set()
+    scheduler._controller.record_runtime_event.assert_not_called()
+
+
 def test_scheduler_rejects_resume_after_computed_token_reset() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._resume_allocating_request_ids = {"r"}
