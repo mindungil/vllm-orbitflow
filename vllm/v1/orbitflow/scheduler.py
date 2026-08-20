@@ -109,6 +109,12 @@ class OrbitFlowConnectorScheduler:
         self._resume_requested_request_ids: set[str] = set()
         self._resume_allocating_request_ids: set[str] = set()
         self._completed_resume_request_ids: set[str] = set()
+        # Resumes handed to the core, still awaiting worker confirmation.
+        # _resume_requested_request_ids is rebuilt from the CPU-paused set
+        # every step and take_resume_requests() empties that set in the same
+        # step, so it only lives for one step and cannot match a confirmation
+        # that arrives later.
+        self._resume_confirming_request_ids: set[str] = set()
         self._pause_after_migration_request_ids: set[str] = set()
         self._pause_generation: dict[str, int] = {}
         self._pause_num_computed_tokens: dict[str, int] = {}
@@ -566,6 +572,8 @@ class OrbitFlowConnectorScheduler:
             self._resume_allocating_request_ids = set()
         if not hasattr(self, "_completed_resume_request_ids"):
             self._completed_resume_request_ids = set()
+        if not hasattr(self, "_resume_confirming_request_ids"):
+            self._resume_confirming_request_ids = set()
         if not hasattr(self, "_pause_generation"):
             self._pause_generation = {}
         if not hasattr(self, "_pause_num_computed_tokens"):
@@ -705,9 +713,10 @@ class OrbitFlowConnectorScheduler:
             completed_resumes = {
                 req_id
                 for req_id, generation in metadata.executed_resume_transactions
-                if req_id in self._resume_requested_request_ids
+                if req_id in self._resume_confirming_request_ids
                 and generation == self._pause_generation.get(req_id)
             }
+            self._resume_confirming_request_ids.difference_update(completed_resumes)
             self._resume_requested_request_ids.difference_update(completed_resumes)
             self._completed_resume_request_ids.update(completed_resumes)
             for req_id in completed_resumes:
@@ -763,6 +772,7 @@ class OrbitFlowConnectorScheduler:
         ready = self._cpu_paused_request_ids & self._resume_requested_request_ids
         self._cpu_paused_request_ids.difference_update(ready)
         self._resume_allocating_request_ids.update(ready)
+        self._resume_confirming_request_ids.update(ready)
         ordered = tuple(sorted(ready))
         for req_id in ordered:
             self._controller.record_runtime_event(
@@ -821,6 +831,7 @@ class OrbitFlowConnectorScheduler:
         ):
             return
         self._resume_allocating_request_ids.discard(request_id)
+        self._resume_confirming_request_ids.discard(request_id)
         self._cpu_paused_request_ids.add(request_id)
         # The core detached the request, so its GPU blocks are gone. Mirror
         # mark_pause_detached here; leaving the block ids behind would list the
@@ -838,6 +849,7 @@ class OrbitFlowConnectorScheduler:
     def cancel_resume_allocation(self, request_id: str, reason: str) -> None:
         """Drop a stale core resume without creating a phantom retry."""
         self._resume_allocating_request_ids.discard(request_id)
+        self._resume_confirming_request_ids.discard(request_id)
         self._cpu_paused_request_ids.discard(request_id)
         self._resume_requested_request_ids.discard(request_id)
         self._controller.record_runtime_event(
@@ -1372,6 +1384,7 @@ class OrbitFlowConnectorScheduler:
         self._cpu_paused_request_ids.discard(request_id)
         self._resume_requested_request_ids.discard(request_id)
         self._resume_allocating_request_ids.discard(request_id)
+        self._resume_confirming_request_ids.discard(request_id)
         self._completed_resume_request_ids.discard(request_id)
         self._pause_after_migration_request_ids.discard(request_id)
         self._pause_generation.pop(request_id, None)

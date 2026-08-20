@@ -1839,6 +1839,7 @@ def test_scheduler_bounds_planner_batch_and_prioritizes_cpu_resume() -> None:
     scheduler._pause_depositing_request_ids = set()
     scheduler._cpu_paused_request_ids = {"paused"}
     scheduler._resume_requested_request_ids = set()
+    scheduler._resume_confirming_request_ids = set()
     requests = [
         SimpleNamespace(request_id="running", status=RequestStatus.RUNNING),
         SimpleNamespace(request_id="waiting", status=RequestStatus.WAITING),
@@ -1855,7 +1856,9 @@ def test_scheduler_pause_detach_transitions_to_cpu_paused() -> None:
     scheduler._pause_depositing_request_ids = {"r"}
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_requested_request_ids = set()
+    scheduler._resume_confirming_request_ids = set()
     scheduler._resume_allocating_request_ids = set()
+    scheduler._resume_confirming_request_ids = set()
     scheduler._request_block_ids = {"r": [[1], [2]]}
     scheduler._locked_gpu_layers = {"r": (0, 1)}
     scheduler._applying_migrations = {"r": ((0, 1), ())}
@@ -1910,6 +1913,7 @@ def test_scheduler_resume_allocation_failure_returns_to_cpu_pause() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = {"r"}
+    scheduler._resume_confirming_request_ids = set()
     scheduler._pause_generation = {"r": 2}
     scheduler._request_block_ids = {}
     scheduler._locked_gpu_layers = {}
@@ -1936,6 +1940,7 @@ def test_scheduler_rollback_after_allocation_returns_to_cpu_pause() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = set()
+    scheduler._resume_confirming_request_ids = set()
     scheduler._pause_generation = {"r": 2}
     scheduler._request_block_ids = {}
     scheduler._locked_gpu_layers = {}
@@ -1951,6 +1956,7 @@ def test_scheduler_rollback_ignores_an_unpaused_request() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = set()
+    scheduler._resume_confirming_request_ids = set()
     scheduler._pause_generation = {}
     scheduler._request_block_ids = {}
     scheduler._locked_gpu_layers = {}
@@ -1966,6 +1972,7 @@ def test_scheduler_rollback_ignores_an_unpaused_request() -> None:
 def test_scheduler_rejects_resume_after_computed_token_reset() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._resume_allocating_request_ids = {"r"}
+    scheduler._resume_confirming_request_ids = set()
     scheduler._pause_generation = {"r": 1}
     scheduler._pause_num_computed_tokens = {"r": 31}
     scheduler._controller = Mock()
@@ -1980,7 +1987,9 @@ def test_scheduler_cancel_resume_does_not_create_phantom_retry() -> None:
     scheduler = OrbitFlowConnectorScheduler.__new__(OrbitFlowConnectorScheduler)
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = {"missing"}
+    scheduler._resume_confirming_request_ids = set()
     scheduler._resume_requested_request_ids = {"missing"}
+    scheduler._resume_confirming_request_ids = {"missing"}
     scheduler._pause_generation = {"missing": 1}
     scheduler._pause_num_computed_tokens = {"missing": 23}
     scheduler._controller = Mock()
@@ -1997,6 +2006,7 @@ def test_scheduler_ignores_stale_pause_and_resume_worker_transactions() -> None:
     scheduler._pause_depositing_request_ids = {"r"}
     scheduler._pause_generation = {"r": 2}
     scheduler._resume_requested_request_ids = {"r"}
+    scheduler._resume_confirming_request_ids = {"r"}
     scheduler._completed_resume_request_ids = set()
     scheduler._migration_cooldown = set()
     scheduler._requests = {"r": SimpleNamespace(num_computed_tokens=41)}
@@ -2025,6 +2035,7 @@ def test_scheduler_commits_only_matching_resume_worker_transaction() -> None:
     scheduler._pause_generation = {"r": 2}
     scheduler._pause_num_computed_tokens = {"r": 40}
     scheduler._resume_requested_request_ids = {"r"}
+    scheduler._resume_confirming_request_ids = {"r"}
     scheduler._completed_resume_request_ids = set()
     scheduler._migration_cooldown = set()
     scheduler._requests = {"r": SimpleNamespace(num_computed_tokens=41)}
