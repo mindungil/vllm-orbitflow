@@ -239,7 +239,10 @@ class OrbitFlowConnectorScheduler:
                     predicted_tbt_ms=0.0,
                     gpu_bytes=0,
                     violates_slo=False,
-                    prefetch_distance=self._default_prefetch_distance,
+                    prefetch_distance=self._fit_prefetch_distance(
+                        self._locked_gpu_layers.get(req_id, ()),
+                        self._default_prefetch_distance,
+                    ),
                 )
             )
         active_placement = BatchPlacement(
@@ -470,7 +473,14 @@ class OrbitFlowConnectorScheduler:
                     predicted_tbt_ms=request.predicted_tbt_ms,
                     gpu_bytes=request.gpu_bytes,
                     violates_slo=request.violates_slo,
-                    prefetch_distance=request.prefetch_distance,
+                    # A residence migration lands over several steps, so the
+                    # locked layers here can still be the pre-migration set
+                    # while the distance comes from the new plan. The shared
+                    # staging pool rejects that pair, so fit the distance to
+                    # the residence actually installed.
+                    prefetch_distance=self._fit_prefetch_distance(
+                        current, request.prefetch_distance
+                    ),
                 )
             )
         self._prepared_placement = BatchPlacement(
@@ -636,6 +646,24 @@ class OrbitFlowConnectorScheduler:
             and not RequestStatus.is_finished(request.status)
         ]
         return [*active, *resumable[:slots], *waiting[: max(slots - len(resumable), 0)]]
+
+    def _fit_prefetch_distance(self, gpu_layers: tuple[int, ...], distance: int) -> int:
+        """Clamp a prefetch distance to what one residence can service.
+
+        A layer's prefetch occupies the shared staging pool from
+        ``target - distance`` until that layer is consumed, so two consecutive
+        offloaded layers must be more than ``distance`` apart.
+        """
+        num_layers = getattr(self, "_num_layers", 0)
+        resident = set(gpu_layers)
+        offloaded = [layer for layer in range(num_layers) if layer not in resident]
+        if len(offloaded) < 2:
+            return distance
+        min_gap = min(
+            target - previous
+            for previous, target in zip(offloaded, offloaded[1:], strict=False)
+        )
+        return max(0, min(distance, min_gap - 1))
 
     def _migration_has_decode_budget(self, request) -> bool:
         output_tokens = getattr(request, "num_output_tokens", 0)
@@ -1040,7 +1068,13 @@ class OrbitFlowConnectorScheduler:
                         predicted_tbt_ms=request.predicted_tbt_ms,
                         gpu_bytes=request.gpu_bytes,
                         violates_slo=request.violates_slo,
-                        prefetch_distance=request.prefetch_distance,
+                        prefetch_distance=self._fit_prefetch_distance(
+                            applying.get(
+                                request.request_id,
+                                ((), request.gpu_layers),
+                            )[1],
+                            request.prefetch_distance,
+                        ),
                     )
                     for request in placement.requests
                 ),
@@ -1295,7 +1329,9 @@ class OrbitFlowConnectorScheduler:
             predicted_tbt_ms=0.0,
             gpu_bytes=0,
             violates_slo=False,
-            prefetch_distance=self._default_prefetch_distance,
+            prefetch_distance=self._fit_prefetch_distance(
+                self._initial_gpu_layers, self._default_prefetch_distance
+            ),
         )
         self._prepared_placement = BatchPlacement(
             epoch=placement.epoch,
