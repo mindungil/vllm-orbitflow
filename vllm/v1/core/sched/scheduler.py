@@ -438,6 +438,13 @@ class Scheduler(SchedulerInterface):
                 if request is not None and request in self.running:
                     self.running.remove(request)
                     self._kv_reconfig_detached_requests[req_id] = request
+                    # Detaching ends any restoration in progress. A stale
+                    # restoring flag makes every later resume fail the
+                    # invalid_detached_request guard, and that cancellation
+                    # drops the request from the connector's CPU-paused set,
+                    # which is the only set resumes are drawn from.
+                    self._kv_reconfig_restoring_req_ids.discard(req_id)
+                    self._kv_reconfig_migrated_req_ids.discard(req_id)
             if detach_ids:
                 reconfig.mark_kv_cache_detached(freed_blocks)
             migrations = {

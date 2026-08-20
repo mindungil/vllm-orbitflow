@@ -1911,6 +1911,8 @@ def test_scheduler_resume_allocation_failure_returns_to_cpu_pause() -> None:
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = {"r"}
     scheduler._pause_generation = {"r": 2}
+    scheduler._request_block_ids = {}
+    scheduler._locked_gpu_layers = {}
     scheduler._pause_num_computed_tokens = {"r": 31}
     scheduler._controller = Mock()
 
@@ -1935,6 +1937,8 @@ def test_scheduler_rollback_after_allocation_returns_to_cpu_pause() -> None:
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = set()
     scheduler._pause_generation = {"r": 2}
+    scheduler._request_block_ids = {}
+    scheduler._locked_gpu_layers = {}
     scheduler._pause_num_computed_tokens = {"r": 31}
     scheduler._controller = Mock()
 
@@ -1948,6 +1952,8 @@ def test_scheduler_rollback_ignores_an_unpaused_request() -> None:
     scheduler._cpu_paused_request_ids = set()
     scheduler._resume_allocating_request_ids = set()
     scheduler._pause_generation = {}
+    scheduler._request_block_ids = {}
+    scheduler._locked_gpu_layers = {}
     scheduler._pause_num_computed_tokens = {}
     scheduler._controller = Mock()
 

@@ -822,6 +822,11 @@ class OrbitFlowConnectorScheduler:
             return
         self._resume_allocating_request_ids.discard(request_id)
         self._cpu_paused_request_ids.add(request_id)
+        # The core detached the request, so its GPU blocks are gone. Mirror
+        # mark_pause_detached here; leaving the block ids behind would list the
+        # request as both resident and CPU-paused when the next batch is planned.
+        self._request_block_ids.pop(request_id, None)
+        self._locked_gpu_layers[request_id] = ()
         self._controller.record_runtime_event(
             "restore_allocation_failed",
             request_id=request_id,
