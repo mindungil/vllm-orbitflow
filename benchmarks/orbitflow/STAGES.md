@@ -5,8 +5,12 @@ acceptance criteria.
 
 | Stage | Branch | Purpose |
 |---|---|---|
-| Stage 1 | `orbitflow-v1-stage1-faithful` | Faithful, auditable V1 port of the paper mechanisms |
-| Stage 2 | `orbitflow-v1-stage2-native` | V1-native redesigns and optimizations measured against frozen Stage 1 |
+| Stage 1 | `orbitflow-v1` | Faithful, auditable V1 port of the paper mechanisms |
+| Stage 2 | not yet created | V1-native redesigns and optimizations measured against frozen Stage 1 |
+
+The Stage 1 work lives on `orbitflow-v1`; the `orbitflow-v1-stage1-faithful`
+and `orbitflow-v1-stage2-native` names this file previously used were never
+created in any remote or local clone.
 
 The exact vLLM base for Stage 1 is tag `v0.25.1`, commit
 `752a3a504485790a2e8491cacbb35c137339ad34`. Stage 2 must be rebased or

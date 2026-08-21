@@ -158,7 +158,12 @@ Current constraints are enforced at startup:
   `ngram_gpu` proposers; model-based proposers such as EAGLE, MTP, and
   `draft_model` remain disabled until their draft KV layers have explicit
   OrbitFlow placement semantics;
-- prefix caching disabled.
+- prefix caching disabled. This is structural, not a missing feature: OrbitFlow
+  keeps an active request's KV under connector ownership with per-request,
+  per-layer block ownership, while vLLM's prefix cache shares blocks by content
+  hash. Deployments that rely on prefix reuse should measure the trade-off,
+  since vLLM's own `OffloadingConnector` requires prefix caching and therefore
+  cannot run alongside OrbitFlow.
 
 `validate_transfers` deliberately excludes the blocks written by the current
 forward from its pre-update H2D comparison. Compiled and eager attention may

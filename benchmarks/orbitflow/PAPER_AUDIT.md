@@ -16,7 +16,7 @@ and separates tested behavior from unsupported combinations.
 | Future decode/KV growth window | Per-request KV bytes per step constrain the placement validity window; scheduler replans on expiry/topology/profile changes | planner window tests and multi-epoch GPU logs | Complete |
 | Runtime feedback and re-planning | Worker timing profiles are aggregated by `OrbitFlowRuntimeProfiler`, returned through connector output, and consumed in later planning epochs | profiler/runtime/controller tests and observed placement epochs | Complete |
 | One-step-ahead solver execution | Steady-state replans run on a dedicated CPU thread for the next decode step; profiles add one token of KV growth, incompatible arrivals are held until a compatible plan is consumed, and initial/safety plans remain synchronous | controller tests and machine-readable planner trace | Implemented; GPU transition evidence pending |
-| PAUSE/RESUME without recomputation | A running victim's full KV is deposited at once on every TP rank (see the eviction-granularity note below), all permanent/staging GPU blocks are released, Request state remains intact, and fresh blocks are restored before decode resumes | transaction/liveness tests; TP=1/2/4 forced-pause traces with positive freed-block counts, byte validation, and batch-shape-matched output controls | Complete; final campaign rerun pending |
+| PAUSE/RESUME without recomputation | A running victim's full KV is deposited at once on every TP rank (see the eviction-granularity note below), all permanent/staging GPU blocks are released, Request state remains intact, and fresh blocks are restored before decode resumes | transaction/liveness tests; TP=1/2/4 forced-pause traces with positive freed-block counts, byte validation, and batch-shape-matched output controls; 70B TP=4 pressure runs completing with 43-86 pauses per run | Complete. Reaching that state required six liveness fixes recorded in the commit log; before them a 6-request pressure run logged 45,500 scheduler steps without generating a token |
 | Live layer migration | Demoted layers are deposited before block-table rebinding; promoted layers are force-loaded before compute; scheduler applies the rebalance atomically | migration tests, hash controls, transfer validation | Complete |
 | Token Deposit | EngineCore FIFO paces sync/async frontend output, feeds its actual per-request backlog into planner slack, and flushes the remaining FIFO deposit when generation completes | final-burst/FIFO/routing tests, token traces, forced-offload validation | Complete, cadence rather than hard per-token guarantee |
 | Layer load barrier | A transfer-stream event is awaited by the compute stream before the corresponding KV update; D2H waits for layer compute | runtime/layer-store tests and byte validation | Complete |
@@ -85,6 +85,45 @@ and vLLM async scheduling are supported; `docs/features/orbitflow_v1.md` is
 the authoritative statement of the current boundary. These are explicit compatibility limits, not missing mechanisms from
 the paper's evaluated single-pipeline active-request design.
 
+## Prefix caching is the binding deployment constraint
+
+`OrbitFlowConnector.validate_config()` raises when `enable_prefix_caching` is
+set, and that is structural rather than unimplemented: OrbitFlow keeps an active
+request's KV under connector ownership with per-request, per-layer block
+ownership, while vLLM's prefix cache shares blocks by content hash. The two
+ownership models conflict, which is also why
+`get_num_new_matched_tokens()` deliberately returns zero.
+
+vLLM's own `OffloadingConnector` is the opposite: it extends the prefix cache by
+offloading completed blocks, so it needs prefix caching enabled to do anything.
+The two connectors therefore cannot be compared under one configuration, and any
+deployment must choose between them.
+
+A 70B TP=4 measurement on a prefix-sharing workload (65,536-token shared prefix,
+512-token suffix, 18 requests, 740,128-token KV envelope) quantifies the cost:
+
+| System | prefix caching | cache hit rate | median TTFT | median ITL | output tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| stock | on | 47.0% | 22.8 s | 47.5 ms | 24.4 |
+| native offload | on | 43.9% | 23.0 s | 47.6 ms | 24.9 |
+| OrbitFlow | off | 0.0% | 289 s | 114.5 ms | 1.40 |
+
+OrbitFlow's wall-clock is identical whether the workload shares prefixes or not
+(289 s versus 291 s), because it cannot use the reuse at all. On the same
+workload without prefix sharing it wins the token-delivery metrics by a wide
+margin (median ITL 114 ms versus 2,985 ms, p99 320 ms versus 3,638 ms), so the
+mechanism is effective.
+
+That synthetic workload uses random-token prefixes, which suppresses reuse for
+stock while leaving OrbitFlow unaffected. Repeating the comparison on real
+multi-turn document QA (BookSum documents, 60,000 tokens each, growing per-turn
+context, 94.4% measured hit rate for stock) reverses the outcome: stock reaches
+61-64 ms median inter-token latency and 76.7 ms p99, better than OrbitFlow's
+103.9 ms median, while OrbitFlow's p99 rises to 29,252 ms. `RESULTS.md` records
+both campaigns. The deployment conclusion should follow the real-document
+numbers: on traffic that carries prefix reuse, the caching OrbitFlow forgoes
+costs more than its active-KV placement gains.
+
 ## Evidence boundary
 
 The implementation and experiments establish the request-wise placement,
@@ -95,3 +134,14 @@ prove research priority, universal hardware/model generality, or superiority
 over resident stock vLLM. `RESULTS.md` therefore reports negative baselines,
 byte-validation scope, greedy near-tie differences, and Token Deposit tail
 jitter alongside the positive request-wise-policy ablation.
+
+Two measurement caveats bound every comparison recorded here. Output-hash
+equality is not a correctness criterion: stock vLLM alone produces different
+greedy hashes when only `max_num_seqs` changes (5/6 matched), because batch
+composition changes floating-point accumulation order and greedy near-ties then
+resolve differently. Byte validation of the transfers is the correctness
+evidence. And vLLM's `Preemptions:` log line cannot be used to count
+preemptions: `LoggingStatLogger.log()` calls `_update_stats()`, which resets
+`num_preemptions` to zero, before the line's `> 0` guard reads it, so the line
+never prints. Preemption counts in this repository come from direct
+instrumentation of `Scheduler._preempt_request`.

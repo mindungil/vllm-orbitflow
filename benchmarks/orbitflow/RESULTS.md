@@ -8,6 +8,144 @@ completion described below. The runtime reports a development version because
 the tagged tree has local feature commits; its source base and loaded extension
 binaries are from the official 0.25.1 release.
 
+## 70B deployment evaluation (2026-08-21)
+
+A later campaign evaluates the whole OrbitFlow system as a deployment choice
+rather than decomposing it into the paper's component ablation. It runs
+Llama-3.1-70B-Instruct at TP=4 with `--gpu-memory-utilization 0.95` and no
+artificial KV cap: model weights alone leave a measured 740,128-token envelope,
+so pressure comes from the workload rather than from a configured budget. The
+harness is vLLM's own `vllm serve` plus `vllm bench serve`, which reports
+per-token inter-token latency percentiles; the repository's own benchmark script
+records only one mean inter-token interval per request and cannot see the
+distribution that Token Deposit exists to shape.
+
+Workload: `prefix_repetition`, 65,536-token shared prefix, 512-token suffix,
+64 output tokens, 18 requests at 1 req/s, two repetitions. The reuse axis is
+`--prefix-repetition-num-prefixes`: 18 gives every request its own prefix,
+2 makes nine requests share one.
+
+Without prefix reuse:
+
+| System | median TTFT | median ITL | p99 ITL | median TPOT | output tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stock | 230 s | 2,985 ms | 3,638 ms | 3,118 ms | 1.92 |
+| native offload | 185 s | 2,917 ms | 3,709 ms | 3,128 ms | 1.95 |
+| OrbitFlow | 291 s | **114 ms** | **320 ms** | **112 ms** | 1.53 |
+
+With prefix reuse:
+
+| System | median TTFT | median ITL | median E2E | output tok/s | cache hits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stock | 22.8 s | 47.5 ms | 26 s | 24.4 | 47.0% |
+| native offload | 23.0 s | 47.6 ms | 27 s | 24.9 | 43.9% |
+| OrbitFlow | 289 s | 114.5 ms | 320 s | 1.40 | 0.0% |
+
+Three conclusions follow. OrbitFlow improves token delivery by more than an
+order of magnitude when prefix reuse is absent, which is the regime its active-KV
+placement targets. It gains nothing from reuse, so on reuse-bearing traffic the
+prefix-caching it must forgo costs more than its placement gains. And vLLM's
+native offloading tracks stock in both regimes, so OrbitFlow's contribution does
+not duplicate what vLLM already provides; the two operate on different objects
+(completed prefix blocks versus an in-flight request's active KV).
+
+Throughput is never OrbitFlow's axis: it loses on output tokens per second in
+every condition measured.
+
+### Pressure sweep
+
+A follow-up campaign holds the same envelope and sweeps concurrency, three
+repetitions per cell, resetting the prefix cache before every run through
+`POST /reset_prefix_cache?reset_external=true` (`VLLM_SERVER_DEV_MODE=1`).
+Without that reset the second and third repetitions inherit a cache warmed by
+the first: an 8-request stock cell fell from 120 s to 22 s purely from
+repetition order, so any campaign that repeats identical prompts against a live
+server must reset between runs or report only the first repetition.
+
+Requests each carry a distinct 65,536-token prefix, so no reuse exists within a
+run either.
+
+| Requests | Working set | System | median TTFT | median ITL | p99 ITL | median TPOT | tok/s |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 262,144 (35%) | stock | 62.2 s | 44.8 ms | 3,606 ms | 842 ms | 2.13 |
+| | | native | 62.7 s | 44.3 ms | 3,628 ms | 849 ms | 2.12 |
+| | | OrbitFlow | 78.6 s | 114.7 ms | **232 ms** | **112 ms** | 1.48 |
+| 8 | 524,288 (70%) | stock | 112.3 s | 2,698 ms | 3,598 ms | 2,100 ms | 1.65 |
+| | | native | 113.1 s | 1,056 ms | 3,618 ms | 2,006 ms | 1.49 |
+| | | OrbitFlow | 137.0 s | **114.9 ms** | **234 ms** | **112 ms** | 1.61 |
+| 12 | 786,432 (106%) | stock | 159.3 s | 2,881 ms | 3,593 ms | 2,809 ms | 1.88 |
+| | | native | 160.5 s | 2,908 ms | 3,615 ms | 2,830 ms | 1.69 |
+| | | OrbitFlow | 190.0 s | **115.2 ms** | **238 ms** | **113 ms** | 1.35 |
+| 18 | 1,179,648 (159%) | stock | 230.0 s | 2,989 ms | 3,642 ms | 3,119 ms | 1.98 |
+| | | native | 232.0 s | 2,981 ms | 3,661 ms | 3,128 ms | 1.98 |
+| | | OrbitFlow | 331.3 s | **114.7 ms** | **305 ms** | **113 ms** | 1.63 |
+
+OrbitFlow's inter-token latency is flat across the whole sweep: 114.7 ms at 35%
+occupancy and 114.7 ms at 159%, with p99 between 232 ms and 305 ms. Stock and
+native degrade from 45 ms to about 2,990 ms over the same range, so the two
+curves cross between 4 and 8 concurrent requests. Repetition spread is 115-115 ms
+for OrbitFlow and 2,952-3,007 ms for stock at 18 requests, so the gap is far
+outside run-to-run noise.
+
+The cost is TTFT, which OrbitFlow loses at every point and by a widening margin
+(26% slower at 4 requests, 44% at 18), and throughput, which it loses
+everywhere.
+
+### Real documents
+
+The sweeps above use `prefix_repetition`, whose prefixes are random tokens. A
+separate campaign replaces them with real text: BookSum documents truncated to
+60,000 tokens, turned into multi-turn document QA where turn *k*'s prompt is the
+document plus every earlier question and answer placeholder plus a new question.
+Eighteen requests, 64 output tokens, 1 req/s, two repetitions, prefix cache
+reset before each run. Reuse is set by how the turns are distributed: six
+documents with three turns each, or two documents with nine turns each.
+
+Six documents, three turns each:
+
+| System | median TTFT | median ITL | p99 ITL | median TPOT | median E2E | tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| stock | 19.5 s | 64.3 ms | 2,923 ms | 199 ms | 26.6 s | 30.8 |
+| native offload | 19.8 s | 64.3 ms | 2,951 ms | 200 ms | 26.9 s | 30.5 |
+| OrbitFlow | 156.7 s | 103.6 ms | 3,559 ms | 119 ms | 222.1 s | 2.59 |
+
+Two documents, nine turns each:
+
+| System | median TTFT | median ITL | p99 ITL | median TPOT | median E2E | tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| stock | 12.7 s | 61.4 ms | **76.7 ms** | 56.8 ms | 15.9 s | 39.4 |
+| native offload | 12.9 s | 63.1 ms | 80.3 ms | 57.2 ms | 16.1 s | 39.3 |
+| OrbitFlow | 254.2 s | 103.9 ms | **29,252 ms** | 620 ms | 311.5 s | 1.96 |
+
+Measured prefix cache hit rate was 94.4% for stock and native and 0.0% for
+OrbitFlow in both conditions.
+
+This inverts the synthetic result and is the more important finding. Multi-turn
+document QA gives stock a 94.4% hit rate, so its inter-token latency collapses
+to 61-64 ms and its p99 to 76.7 ms — better than OrbitFlow's 103.9 ms median on
+the same workload. OrbitFlow's p99 reaches 29,252 ms in the nine-turn condition,
+where the growing per-turn context is exactly what its placement is supposed to
+handle. The synthetic sweep's order-of-magnitude inter-token win therefore holds
+only where prefix reuse is genuinely absent; on realistic multi-turn traffic
+stock wins every latency metric as well as throughput.
+
+The gap between the two campaigns is a workload-selection effect, not a
+measurement artifact: `prefix_repetition` prefixes are random tokens, which
+suppresses reuse for stock while leaving OrbitFlow unaffected, so it flatters
+OrbitFlow. Any deployment claim should be based on the real-document numbers.
+
+### Parameter sensitivity
+
+`num_resident_layers` (20/40/60 of 80) and `prefetch_distance` (1/3/5) were
+swept on a 12-request, 32,768-token-prefix workload. Median inter-token latency
+stayed within 116.9-118.4 ms across all six configurations. The planner
+re-derives per-request residence each epoch, so these values act as bounds
+rather than operating points, and the campaign's choice of 40 layers with
+distance 3 does not handicap the system. p99 ITL ranged from 232 ms to 4,395 ms
+on single runs, which is repetition noise rather than a parameter effect.
+
+## Original campaign
+
 The results support six distinct conclusions:
 
 1. the V1 port executes real layer-wise CPU and NVMe offload, live residence
@@ -17,6 +155,9 @@ The results support six distinct conclusions:
    over the uniform-distance ablation on the heterogeneous long-decode workload;
 3. stock vLLM remains substantially faster whenever the workload already fits
    in GPU KV memory. OrbitFlow is not an absolute throughput win in this setup.
+   The 70B campaign above extends this: stock is faster on output tokens per
+   second even when the workload does *not* fit, so throughput is not an axis
+   OrbitFlow competes on at any pressure measured here;
 4. the completed EngineCore Token Deposit paces real outputs at their requested
    TBT and feeds the measured backlog into subsequent placement epochs.
 5. vLLM's independent V1 CPU OffloadingConnector is nearly throughput-neutral
@@ -91,6 +232,14 @@ test of eviction recovery or of LayerKV.
 | Second model architecture | Qwen2.5-7B-Instruct, 4K × 2, 8 outputs, 14/28 nominal resident layers, 0.20 GiB planner cap, byte validation | Completed with PAUSE/RESUME and multiple placement epochs; both hashes matched stock; no transfer error; zero 1 s TBT-SLO violations |
 | Tensor parallel | TP=2, 8K/12K × 4, 16 outputs, 1 GiB planner capacity, byte validation | Both ranks performed matching migration/force-load actions; all four hashes matched TP=2 baseline; no transfer error |
 | NVMe tier | 8K × 1, 8 outputs, 0.04 GiB CPU cache, 2 GiB NVMe budget, byte validation | Spilled 8 arenas totaling 269,484,032 bytes, reloaded them, matched baseline hash, and met the 2 s TBT SLO |
+
+Preemption counts in this section were read from vLLM's `Preemptions:` log
+line, which never prints: `LoggingStatLogger.log()` resets `num_preemptions`
+inside `_update_stats()` before the line's `> 0` guard reads it. Any statement
+below that infers "no preemption occurred" from that line is unsupported.
+Direct instrumentation of `Scheduler._preempt_request` on a 2.0 GiB envelope
+with 4x5000-token prompts and 2048 output tokens recorded one preemption and
+6,064 recomputed tokens, so V1 does preempt and recompute under pressure.
 
 An exploratory 8K × 16 high-concurrency pair (`v0251-preemption8k-*`) did
 not trigger native KV transfer counters: stock and native delivered 114.465
