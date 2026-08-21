@@ -156,6 +156,12 @@ def parse_args() -> argparse.Namespace:
         help="Multiplier applied to profile-derived per-request SLOs",
     )
     parser.add_argument("--max-slo-violations", type=int, default=0)
+    parser.add_argument(
+        "--native-offload-prompt-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="vLLM native offloading: restrict stores to prompt blocks",
+    )
     parser.add_argument("--enable-token-deposit", action="store_true")
     parser.add_argument(
         "--pause-resume",
@@ -419,6 +425,10 @@ def connector_config(args: argparse.Namespace) -> KVTransferConfig | None:
             kv_connector_extra_config={
                 "spec_name": "CPUOffloadingSpec",
                 "cpu_bytes_to_use": int(args.cpu_cache_gb * (1 << 30)),
+                # Default true, which skips every decode block. OrbitFlow moves
+                # decode KV, so the control has to as well or the comparison is
+                # prefill-only on one side.
+                "offload_prompt_only": args.native_offload_prompt_only,
             },
         )
     planning_policy = planning_policy_for_mode(args.mode)
